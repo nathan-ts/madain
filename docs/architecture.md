@@ -6,7 +6,7 @@
 
 Madain is an independent remote MCP gateway mediating agent access to the configured private GitHub repository.
 
-- **Gateway:** Worker, D1 schema, infrastructure code and operational documentation.
+- **Gateway:** Worker, D1 schema, Wrangler configuration and operational documentation.
 - **Content repository:** private GitHub repository configured for the deployment; source of truth for documents.
 - **Clients:** MCP-compatible agents and applications; no specific client runtime is required.
 - Agents authenticate to Madain with individual credentials, never GitHub credentials.
@@ -17,21 +17,21 @@ Madain is an independent remote MCP gateway mediating agent access to the config
 2. **MCP handler** — Cloudflare Agents SDK `createMcpHandler` and MCP SDK v2; fresh server instance per request.
 3. **D1** — identity, path-rule and audit metadata only; no memory document bodies.
 4. **GitHub App** — installed only on the configured private content repository; short-lived installation tokens used for Contents API calls.
-5. **Terraform** — source of truth for Cloudflare resources, Worker versions, deployments, D1 binding and Worker secrets.
+5. **Wrangler** — source of truth for Worker configuration, D1 binding, migrations and deployment.
+6. **GitHub Actions** — validates pull requests and deploys validated commits pushed to `main`.
 
 ## Deployment model
 
-Terraform owns all Cloudflare infrastructure and Worker release/deployment resources:
+Wrangler is the only Cloudflare infrastructure/deployment CLI:
 
-- `cloudflare_d1_database` creates the D1 database.
-- `cloudflare_worker` manages the Worker and workers.dev subdomain.
-- `cloudflare_worker_version` uploads the compiled module and bindings.
-- `cloudflare_workers_deployment` assigns production traffic to the selected immutable version.
-- `terraform_data` orchestrates versioned D1 SQL migrations using Cloudflare's supported `cf d1 migrations apply` command.
+- `wrangler.jsonc` defines the Worker entry point, compatibility date/flags, observability, D1 binding and migrations directory.
+- The D1 database is created once with `wrangler d1 create`; its non-secret UUID is stored in `wrangler.jsonc`.
+- Numbered SQL migrations under `migrations/` are applied with `wrangler d1 migrations apply DB --remote`.
+- `wrangler deploy` bundles TypeScript from `src/index.ts`, uploads the Worker and configures declared bindings.
+- Worker secrets are provisioned and rotated separately with `wrangler secret put`; secret values are not committed or placed in GitHub Actions.
+- GitHub Actions runs type-checking, tests and a Wrangler dry-run build for pull requests. Pushes to `main` repeat validation, apply outstanding remote D1 migrations, then deploy the Worker.
 
-TypeScript is bundled with esbuild before Terraform runs. Wrangler is not used for provisioning, uploading, deployment, bindings, secrets or migrations.
-
-**D1 migration limitation:** the Cloudflare Terraform provider exposes the D1 database resource but does not currently expose a resource for applying SQL statements/migrations. Cloudflare's D1 query API is also explicitly marked as not implemented in Terraform. Madain therefore invokes Cloudflare's supported D1 migration CLI from a Terraform `terraform_data` provisioner. Terraform tracks migration-file changes and orders migrations before Worker deployment; Cloudflare's D1 migration ledger prevents already-applied migrations from running again. This is an explicit provider gap, not a second infrastructure authority.
+The workflow does not create, replace or delete the D1 database. Initial database creation and secret provisioning are explicit one-time setup steps. Wrangler does not provide Terraform-style state, plans or general-purpose drift detection; the Wrangler configuration is the committed source of truth for supported Worker settings.
 
 ## Request flow
 
@@ -55,9 +55,9 @@ TypeScript is bundled with esbuild before Terraform runs. Wrangler is not used f
 
 The current code implements only identity authentication, `whoami`, `memory_read` and `memory_list`. Write operations and administrative enrollment are not implemented.
 
-## Secrets and Terraform state
+## Secrets
 
-Worker secrets are attached to Worker versions as Cloudflare `secret_text` bindings. Terraform marks their input variables sensitive, but **sensitive does not mean absent from Terraform state**. The GitHub App private key and agent-token pepper can therefore be present in state. Use encrypted, access-controlled remote state or a tightly protected local state file; never commit state, plans or tfvars. If state exposure is unacceptable, move secret injection to a separate secret-management workflow and document that as an explicit exception.
+Worker secrets are stored by Cloudflare and are provisioned separately from source control using Wrangler. Required values include the configured content repository identifier, GitHub App credentials and agent-token pepper. GitHub Actions stores only the Cloudflare API token and account ID needed to run migrations and deploy. Never put Worker secrets in `wrangler.jsonc`, source files, workflow YAML or repository variables.
 
 ## GitHub boundary
 
@@ -76,9 +76,9 @@ The GitHub App should have only the repository permissions required by implement
 
 ## Planned phases
 
-1. Scaffold and Terraform/D1 foundation.
+1. Scaffold, Wrangler configuration and D1 foundation.
 2. Token enrollment, revocation and rotation.
 3. Complete read/list/search filtering and anti-enumeration tests.
 4. Write/update/delete operations and commit audit.
 5. Protected-path administration and policy revisioning.
-6. Quotas, rate limits, deployment automation, monitoring and recovery drills.
+6. Quotas, rate limits, monitoring and recovery drills.
