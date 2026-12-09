@@ -1,9 +1,12 @@
 locals {
   migrations_dir  = "${path.module}/../../migrations"
   migration_files = sort(fileset(local.migrations_dir, "*.sql"))
-  migration_hash  = sha256(join("|", [
-    for file in local.migration_files :
-    "${file}:${filesha256("${local.migrations_dir}/${file}")}"
+  migration_hash = sha256(join("|", [
+    for file in local.migration_files : format(
+      "%s:%s",
+      file,
+      filesha256(format("%s/%s", local.migrations_dir, file))
+    )
   ]))
 }
 
@@ -22,13 +25,17 @@ resource "cloudflare_d1_database" "policy" {
 resource "terraform_data" "d1_migrations" {
   triggers_replace = [
     cloudflare_d1_database.policy.id,
-    local.migration_hash
+    local.migration_hash,
   ]
 
   depends_on = [cloudflare_d1_database.policy]
 
   provisioner "local-exec" {
-    command = "cf d1 migrations apply ${cloudflare_d1_database.policy.id} --dir '${local.migrations_dir}'"
+    command = format(
+      "cf d1 migrations apply %s --dir '%s'",
+      cloudflare_d1_database.policy.id,
+      local.migrations_dir
+    )
 
     environment = {
       CLOUDFLARE_ACCOUNT_ID = var.account_id
@@ -57,7 +64,7 @@ resource "cloudflare_workers_script" "madain" {
       type = "plain_text"
       name = "GITHUB_REPOSITORY"
       text = var.github_repository
-    }
+    },
   ]
 
   observability = {
