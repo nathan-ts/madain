@@ -1,8 +1,7 @@
 locals {
   migrations_dir  = "${path.module}/../../migrations"
   migration_files = sort(fileset(local.migrations_dir, "*.sql"))
-  migration_hash  = sha256(join("
-", [
+  migration_hash  = sha256(join("|", [
     for file in local.migration_files :
     "${file}:${filesha256("${local.migrations_dir}/${file}")}"
   ]))
@@ -12,6 +11,7 @@ resource "cloudflare_d1_database" "policy" {
   account_id            = var.account_id
   name                  = var.d1_database_name
   primary_location_hint = "enam"
+
   lifecycle {
     prevent_destroy = true
   }
@@ -24,10 +24,12 @@ resource "terraform_data" "d1_migrations" {
     cloudflare_d1_database.policy.id,
     local.migration_hash
   ]
+
   depends_on = [cloudflare_d1_database.policy]
 
   provisioner "local-exec" {
     command = "cf d1 migrations apply ${cloudflare_d1_database.policy.id} --dir '${local.migrations_dir}'"
+
     environment = {
       CLOUDFLARE_ACCOUNT_ID = var.account_id
     }
@@ -41,9 +43,9 @@ resource "cloudflare_workers_script" "madain" {
   content_file   = "${path.module}/../../build/index.js"
   content_sha256 = filesha256("${path.module}/../../build/index.js")
 
-  compatibility_date = var.compatibility_date
+  compatibility_date  = var.compatibility_date
   compatibility_flags = ["nodejs_compat"]
-  keep_bindings = ["secret_text"]
+  keep_bindings        = ["secret_text"]
 
   bindings = [
     {
