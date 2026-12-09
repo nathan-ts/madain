@@ -19,52 +19,66 @@ jobs:
     name: Validate
     runs-on: ubuntu-latest
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "22.12.0"
-
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Type-check
-        run: npm run typecheck
-
-      - name: Run tests
-        run: npm test
-
-      - name: Build Worker bundle
-        run: npm run build
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+      - run: terraform fmt -check -recursive infrastructure/terraform
+      - name: Validate Terraform
+        run: |
+          terraform -chdir=infrastructure/terraform init -backend=false
+          terraform -chdir=infrastructure/terraform validate
 
   deploy:
-    name: Deploy production
+    name: Apply production
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: validate
     runs-on: ubuntu-latest
     environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      TF_VAR_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      TF_VAR_github_repository: ${{ vars.GITHUB_CONTENT_REPOSITORY }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "22.12.0"
-
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Apply remote D1 migrations
-        run: npm run db:migrations:apply
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Install Cloudflare CLI for D1 migrations
+        run: npm install --global cf@1
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+      - name: Configure R2 backend
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-
-      - name: Deploy Worker
-        run: npm run deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          cat > infrastructure/terraform/backend.hcl <<EOF
+          bucket = "madain-terraform-state"
+          key = "madain/production/terraform.tfstate"
+          region = "auto"
+          endpoints = { s3 = "https://$ACCOUNT_ID.r2.cloudflarestorage.com" }
+          skip_credentials_validation = true
+          skip_metadata_api_check = true
+          skip_region_validation = true
+          skip_requesting_account_id = true
+          skip_s3_checksum = true
+          use_path_style = true
+          use_lockfile = true
+          EOF
+      - name: Terraform init
+        run: terraform -chdir=infrastructure/terraform init -backend-config=backend.hcl
+      - name: Terraform apply
+        run: terraform -chdir=infrastructure/terraform apply -auto-approve

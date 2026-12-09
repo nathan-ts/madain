@@ -1,0 +1,78 @@
+locals {
+  migrations_dir  = "${path.module}/../../migrations"
+  migration_files = sort(fileset(local.migrations_dir, "*.sql"))
+  migration_hash  = sha256(join("
+", [
+    for file in local.migration_files :
+    "${file}:${filesha256("${local.migrations_dir}/${file}")}"
+  ]))
+}
+
+resource "cloudflare_d1_database" "policy" {
+  account_id            = var.account_id
+  name                  = var.d1_database_name
+  primary_location_hint = "enam"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# The provider has no native D1 SQL migration resource. This provisioner
+# invokes Cloudflare's supported cf migration CLI; D1's ledger makes retries safe.
+resource "terraform_data" "d1_migrations" {
+  triggers_replace = [
+    cloudflare_d1_database.policy.id,
+    local.migration_hash
+  ]
+  depends_on = [cloudflare_d1_database.policy]
+
+  provisioner "local-exec" {
+    command = "cf d1 migrations apply ${cloudflare_d1_database.policy.id} --dir '${local.migrations_dir}'"
+    environment = {
+      CLOUDFLARE_ACCOUNT_ID = var.account_id
+    }
+  }
+}
+
+resource "cloudflare_workers_script" "madain" {
+  account_id     = var.account_id
+  script_name    = var.worker_name
+  main_module    = "index.js"
+  content_file   = "${path.module}/../../build/index.js"
+  content_sha256 = filesha256("${path.module}/../../build/index.js")
+
+  compatibility_date = var.compatibility_date
+  compatibility_flags = ["nodejs_compat"]
+  keep_bindings = ["secret_text"]
+
+  bindings = [
+    {
+      type = "d1"
+      name = "DB"
+      id   = cloudflare_d1_database.policy.id
+    },
+    {
+      type = "plain_text"
+      name = "GITHUB_REPOSITORY"
+      text = var.github_repository
+    }
+  ]
+
+  observability = {
+    enabled = true
+    logs = {
+      enabled         = true
+      invocation_logs = true
+      persist         = true
+    }
+  }
+
+  depends_on = [terraform_data.d1_migrations]
+}
+
+resource "cloudflare_workers_script_subdomain" "madain" {
+  account_id       = var.account_id
+  script_name      = cloudflare_workers_script.madain.script_name
+  enabled          = true
+  previews_enabled = false
+}

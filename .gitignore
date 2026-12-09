@@ -3,7 +3,16 @@ node_modules/
 .env
 .env.*
 !.env.example
-.wrangler/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+terraform.rc
+crash.log
+*.tfplan
+backend.hcl
+build/
 coverage/
 dist/
 .DS_Store

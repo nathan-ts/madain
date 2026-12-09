@@ -1,10 +1,10 @@
 # Madain
 
-Madain is a Cloudflare Workers-based MCP gateway for controlled access to a configured private GitHub repository.
+Madain is a Cloudflare Workers-based MCP gateway for controlled access to a configurable private GitHub repository.
 
 ## Start here
 
-- [Get started](docs/getting-started.md) — prerequisites, Cloudflare setup, configuration and deployment.
+- [Setup and deployment](docs/getting-started.md) — account setup, credentials, secret locations and deployment order.
 - [Architecture](docs/architecture.md) — system boundaries and request flow.
 - [Decision log](docs/decisions/README.md) — durable architectural decisions.
 - [Security model](docs/security-model.md) — identities, path authorization and threat boundaries.
@@ -12,8 +12,6 @@ Madain is a Cloudflare Workers-based MCP gateway for controlled access to a conf
 
 ## Status
 
-**Scaffold initialized; not deployed and not yet security- or integration-tested.** Wrangler is the sole Cloudflare configuration, database-migration and deployment tool. GitHub Actions runs validation on pull requests and deploys validated changes pushed to `main`.
+**Scaffold initialized; not deployed and not yet security- or integration-tested.** Terraform manages Cloudflare infrastructure and Worker deployment. Cloudflare R2 stores Terraform remote state. esbuild compiles the Worker bundle. Terraform orchestrates D1 SQL migrations using Cloudflare's supported cf CLI.
 
-No production credentials or protected-path registry belong in this repository. Cloudflare Worker secrets are provisioned separately and are not stored in GitHub Actions or source control.
-
-Madain is an independent gateway for MCP-compatible clients.
+Production application secrets are stored directly in Cloudflare Worker secret bindings, never in Terraform state or GitHub repository files. CI infrastructure credentials are stored in GitHub Actions secrets. Local development overrides belong in the ignored .dev.vars file.
