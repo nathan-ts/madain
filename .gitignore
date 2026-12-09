@@ -1,0 +1,17 @@
+node_modules/
+.dev.vars
+.env
+.env.*
+!.env.example
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+terraform.rc
+crash.log
+build/
+coverage/
+dist/
+.DS_Store
+Thumbs.db
