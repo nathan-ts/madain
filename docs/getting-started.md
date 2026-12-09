@@ -1,88 +1,83 @@
 # Get started
 
-This guide builds and provisions the initial Madain environment. The current code is an **incomplete scaffold**, not a production-ready gateway.
+This guide configures and deploys the initial Madain environment. The current code is an **incomplete scaffold**, not a production-ready gateway.
 
 ## Prerequisites
 
 - Cloudflare account with Workers and D1 enabled.
 - GitHub permission to create and install an App on the private content repository.
-- Git, Node.js 22/npm, Terraform 1.5+, and the Cloudflare CLI (`cf`) for D1 migrations.
-- Cloudflare API token with minimum Workers Scripts, D1, and Worker deployment permissions.
+- Git, Node.js 22.12.0 or later, and npm.
+- A Cloudflare API token with permission to manage Workers scripts and D1 databases.
 
-## Install dependencies and build
+## Install dependencies and validate locally
 
 ```sh
-npm ci
+npm install
 npm run typecheck
 npm test
 npm run build
 ```
 
-The build uses esbuild to create `build/index.js`. This is a compilation step only; it does not contact Cloudflare or deploy anything.
+Wrangler bundles the TypeScript Worker directly from `src/index.ts`. The build command is a dry-run deployment; it does not publish the Worker.
 
-## GitHub App
+## Create the D1 database
 
-Create an App under your GitHub account. Disable webhooks unless later required. Grant only the repository permissions required by the implemented operations. The current tools require Contents: Read; add write permission only when write operations are implemented and reviewed. Do not grant Actions, Secrets, Administration, Workflows or organization permissions. Install it only on the configured private content repository. Record App ID and installation ID; download its private key and store it outside Git.
+Authenticate Wrangler using a Cloudflare API token and account ID. In Bash:
 
-## Configure Terraform inputs
-
-Copy `infrastructure/terraform/terraform.tfvars.example` to `infrastructure/terraform/terraform.tfvars` and fill in the Cloudflare account ID, the github_repository value (private repository in owner/name format), GitHub App identifiers, PEM private key, and a random agent-token pepper (at least 32 bytes).
-
-The example file is committed; the real `terraform.tfvars` is ignored by Git. Do not commit it.
-
-Set `CLOUDFLARE_API_TOKEN` in the shell. The same token must be available to Terraform and the Cloudflare CLI migration step.
+```sh
+export CLOUDFLARE_API_TOKEN="YOUR_CLOUDFLARE_API_TOKEN"
+export CLOUDFLARE_ACCOUNT_ID="YOUR_CLOUDFLARE_ACCOUNT_ID"
+npx wrangler d1 create madain-policy --location=enam
+```
 
 PowerShell:
 
 ```powershell
 $env:CLOUDFLARE_API_TOKEN = Read-Host "Cloudflare API token"
-terraform -chdir=infrastructure/terraform init
-terraform -chdir=infrastructure/terraform fmt -check
-terraform -chdir=infrastructure/terraform validate
-terraform -chdir=infrastructure/terraform plan -var-file=terraform.tfvars
+$env:CLOUDFLARE_ACCOUNT_ID = Read-Host "Cloudflare account ID"
+npx wrangler d1 create madain-policy --location=enam
 ```
 
-Bash:
+Copy the returned database UUID into `database_id` in `wrangler.jsonc`, replacing the all-zero placeholder. The UUID is configuration, not a credential. Do not create a second database if the intended `madain-policy` database already exists; retrieve its UUID from the Cloudflare dashboard or `npx wrangler d1 list` and use that ID.
 
-```bash
-read -rsp "Cloudflare API token: " CLOUDFLARE_API_TOKEN; export CLOUDFLARE_API_TOKEN; echo
-terraform -chdir=infrastructure/terraform init
-terraform -chdir=infrastructure/terraform fmt -check
-terraform -chdir=infrastructure/terraform validate
-terraform -chdir=infrastructure/terraform plan -var-file=terraform.tfvars
-```
+## Configure Worker secrets
 
-**Terraform state contains secret values.** Marking variables sensitive only redacts CLI output; it does not remove values from state. Before applying, configure an encrypted, access-controlled remote backend or protect the local state file and backups accordingly. Never commit state, plan files or tfvars.
+Create a GitHub App. Disable webhooks unless later required. Grant only the repository permissions required by the implemented operations. The current tools require Contents: Read; add write permission only when write operations are implemented and reviewed. Do not grant Actions, Secrets, Administration, Workflows or organization permissions. Install it only on the configured private content repository.
 
-## Provision, migrate and deploy through Terraform
-
-Review the exact plan, then run:
+Provision the following values directly as encrypted Worker secrets. Run each command and paste the requested value when Wrangler prompts:
 
 ```sh
-terraform -chdir=infrastructure/terraform apply -var-file=terraform.tfvars
+npx wrangler secret put GITHUB_REPOSITORY
+npx wrangler secret put GITHUB_APP_ID
+npx wrangler secret put GITHUB_APP_INSTALLATION_ID
+npx wrangler secret put GITHUB_APP_PRIVATE_KEY
+npx wrangler secret put AGENT_TOKEN_PEPPER
 ```
 
-Terraform creates D1 and the Worker, applies outstanding SQL migrations, uploads the esbuild bundle as a Worker version, configures D1 and secret bindings, and deploys that version.
+Use the private content repository's `owner/name` value for `GITHUB_REPOSITORY`. Paste the complete PEM contents for the GitHub App private key. Generate a random, high-entropy `AGENT_TOKEN_PEPPER` of at least 32 bytes. These values are stored by Cloudflare and must never be committed to this repository.
 
-The Cloudflare provider currently has no native D1 SQL migration resource. Terraform therefore orchestrates `cf d1 migrations apply` through a `terraform_data` provisioner. Install/authenticate the Cloudflare CLI before applying. This is the only external Cloudflare CLI operation; Wrangler is not used.
+## Configure GitHub Actions
 
-The deployment URL is available with:
+In the repository's **Settings → Secrets and variables → Actions → Secrets**, add:
 
-```sh
-terraform -chdir=infrastructure/terraform output -raw worker_url
-```
+- `CLOUDFLARE_API_TOKEN` — the Cloudflare API token.
+- `CLOUDFLARE_ACCOUNT_ID` — the Cloudflare account ID.
 
-## Change and redeploy
+The workflow validates pull requests targeting `main`. A push to `main` (or a manual `workflow_dispatch`) runs validation, applies outstanding remote D1 migrations, and deploys the Worker. Configure the GitHub Actions `production` environment if deployment approvals or additional protection are desired.
 
-After changing Worker code:
+The Cloudflare API token used by Actions needs access to deploy Worker scripts and apply D1 migrations in the target account. Keep it scoped to that account and do not use a global API key.
 
-```sh
-npm run build
-terraform -chdir=infrastructure/terraform plan -var-file=terraform.tfvars
-terraform -chdir=infrastructure/terraform apply -var-file=terraform.tfvars
-```
+## First deployment
 
-After adding a numbered SQL migration under `migrations/`, run the same Terraform plan/apply sequence. The migration provisioner runs when the migration file set changes; Cloudflare's D1 migration ledger skips already-applied files.
+After setting the D1 UUID and Worker secrets, push the configuration to `main`. The workflow will:
+
+1. Install dependencies.
+2. Run TypeScript type-checking and Vitest tests.
+3. Build the Worker bundle with Wrangler's dry-run mode.
+4. Apply unapplied SQL files from `migrations/` to the remote D1 database.
+5. Deploy the Worker using `wrangler.jsonc`.
+
+The workflow does not create or replace the D1 database. Database creation is a one-time bootstrap step; subsequent schema changes are deployed through numbered migration files.
 
 ## Agent enrollment and current limitations
 
