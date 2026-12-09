@@ -53,12 +53,11 @@ Terraform's keep_bindings = ["secret_text"] preserves runtime secrets on later c
 
 Use Cloudflare dashboard: Workers & Pages → madain → Settings → Variables and Secrets → Add → Secret.
 
-Or install and authenticate cf, then run:
+Or run:
 
-    cf auth login
     cf workers secrets update GITHUB_APP_ID --worker madain --type secret_text
 
-The CLI prompts for the value if it is not supplied. Repeat for GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY and AGENT_TOKEN_PEPPER. Do not pass secret values as command-line arguments.
+The CLI prompts for the value if it is not supplied. Repeat for GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY and AGENT_TOKEN_PEPPER. Do not pass secret values as command-line arguments. The CLI uses CLOUDFLARE_API_TOKEN from the environment.
 
 ## R2 remote Terraform state
 
