@@ -70,6 +70,7 @@ Never commit backend.hcl, state files, plan files, R2 credentials or Cloudflare 
 ## GitHub Actions configuration
 
 Create repository Actions variables:
+- DEPLOY_ENABLED — set to true only after the first local Terraform provisioning, Worker secret configuration and GitHub Actions credentials are complete. Until then, the workflow validates but skips production apply.
 - CLOUDFLARE_ACCOUNT_ID
 - GITHUB_CONTENT_REPOSITORY (private repository in owner/name format)
 
