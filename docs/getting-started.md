@@ -25,7 +25,7 @@ No HCP Terraform account is required. Terraform state uses Cloudflare R2.
 3. Open R2 Object Storage and enable it if prompted.
 4. Create a private R2 bucket named madain-terraform-state. It stores Terraform state, not application documents.
 5. Under Account Home → R2 → Manage R2 API tokens, create a token with **Object Read & Write** permission scoped only to madain-terraform-state. Save its Access Key ID and Secret Access Key in a password manager.
-6. Create a separate Cloudflare API token for CI/terraform with Workers Scripts Read and Write plus D1 Edit permissions on this account. Do not use the global API key.
+6. Create a separate Cloudflare API token for CI/Terraform with Workers Scripts Read and Write plus D1 Edit permissions on this account. Do not use the global API key.
 
 The R2 bucket must exist before Terraform can initialize its backend; Terraform cannot create the bucket that stores its own state.
 
@@ -69,12 +69,9 @@ Copy infrastructure/terraform/terraform.tfvars.example to infrastructure/terrafo
 
 The real tfvars file is ignored by Git and contains no secrets.
 
-Authenticate cf locally:
+The cf CLI and Terraform both use CLOUDFLARE_API_TOKEN from the environment. Confirm the CLI sees the intended account:
 
-    cf auth login
     cf auth whoami
-
-The CLI is used only for D1 migrations and Worker secret provisioning. Terraform remains the infrastructure and deployment authority.
 
 PowerShell:
 
@@ -116,7 +113,7 @@ Run:
 
     terraform -chdir=infrastructure/terraform apply -var-file=terraform.tfvars
 
-Terraform creates D1, applies outstanding migrations, uploads the Worker bundle, configures non-secret bindings and enables workers.dev. D1 has prevent_destroy protection.
+Terraform creates D1, applies outstanding migrations, uploads the Worker bundle, configures non-secret bindings and enables workers.dev. D1 has prevent_destroy protection. The Worker URL can be found in the Cloudflare dashboard under Workers & Pages; the account's workers.dev subdomain is not the account ID.
 
 ## REQUIRED: configure runtime secrets after initial provisioning
 
@@ -134,7 +131,7 @@ Required names:
 - GITHUB_APP_PRIVATE_KEY
 - AGENT_TOKEN_PEPPER
 
-Alternatively use cf workers secrets update SECRET_NAME --worker madain --type secret_text. The CLI prompts for the value if it is not supplied. Authenticate with cf auth login first.
+Alternatively use cf workers secrets update SECRET_NAME --worker madain --type secret_text. The CLI prompts for the value if it is not supplied. The same CLOUDFLARE_API_TOKEN environment variable authenticates it.
 
 Verify the four secret names appear in the Worker's bindings list. Values should not be displayed again.
 
