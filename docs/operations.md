@@ -1,30 +1,30 @@
 # Operations
 
-## Terraform lifecycle
+## Deployment lifecycle
 
-Run Terraform from `infrastructure/terraform`. Review every plan before apply. Never commit state, plan files, secret-bearing tfvars or provider credentials.
+Wrangler is the sole Cloudflare configuration and deployment tool. `wrangler.jsonc` defines the Worker entry point, runtime compatibility, observability, D1 binding and migration directory.
 
-Terraform manages the D1 database, Worker, immutable Worker versions, bindings, secret values and traffic deployment. Build the Worker bundle with `npm run build` before planning/applying a code change.
-
-D1 has `prevent_destroy = true` because replacement destroys policy and audit data. Any intentional replacement needs a separate migration/backup plan and explicit owner approval.
+GitHub Actions validates pull requests targeting `main`. A push to `main` or manual workflow dispatch runs the same validation, applies outstanding remote D1 migrations, then deploys the Worker. Do not deploy production changes from an unreviewed working tree.
 
 ## D1 migrations
 
 Applied migration files are immutable. Add a new numbered SQL migration instead of editing an applied migration.
 
-Terraform's `terraform_data.d1_migrations` resource detects changes to migration files and invokes:
+Run migrations locally against the remote database with:
 
 ```sh
-cf d1 migrations apply DATABASE_ID --dir ./migrations
+npm run db:migrations:apply
 ```
 
-The Cloudflare D1 migration ledger records applied migrations. The Cloudflare Terraform provider does not currently expose a native SQL migration resource, so this provisioner is the documented exception to provider-native resource management. Do not run migrations manually in production unless recovering from a failed Terraform apply.
+The production workflow runs this command before deploying code. Wrangler records applied migration names in D1's `d1_migrations` table and skips migrations already applied. Review every SQL migration before merging it to `main`; production migrations are automatically applied by the deployment workflow.
 
-## Secrets and state
+The D1 database is not created or replaced by the deployment workflow. Its UUID is configured in `wrangler.jsonc`. Treat database replacement as a separately reviewed recovery operation.
 
-Worker secrets are configured as `secret_text` bindings by Terraform. Terraform variables marked `sensitive` are redacted from normal CLI output, but their values remain in Terraform state. Protect state and backups with encryption and strict access control. Never commit state, plan files or tfvars.
+## Secrets
 
-Rotate credentials by updating the private tfvars input and applying a reviewed Terraform plan. Store credentials in an approved secrets manager.
+Worker secrets are stored by Cloudflare and are not declared as plaintext values in `wrangler.jsonc`. Provision or rotate them with `wrangler secret put SECRET_NAME`. Required secrets are listed in the getting-started guide.
+
+GitHub Actions stores only the Cloudflare deployment credentials as repository secrets. Never commit API tokens, GitHub App private keys, agent-token pepper values, local `.dev.vars` files or secret-bearing exports.
 
 ## Monitoring
 
@@ -32,8 +32,8 @@ Monitor Worker errors, 401/503 responses, D1 failures, GitHub API rate limits an
 
 ## Recovery
 
-Back up Terraform state privately. Export D1 using Cloudflare-supported backup/export mechanisms before schema/account changes. Test restoration of identities and ACLs. Content remains in the configured GitHub repository and has its own version history. Successful deployment does not prove authorization or recovery; run smoke tests after each release.
+Export or back up D1 using Cloudflare-supported backup/export mechanisms before schema or account changes. Test restoration of identities and ACLs. Content remains in the configured GitHub repository and has its own version history. Successful deployment does not prove authorization or recoverability; run smoke tests after each release.
 
 ## Teardown
 
-Do not destroy D1 during routine Worker redeployment. The resource has Terraform lifecycle protection. Destruction requires a separately reviewed change.
+Do not delete the D1 database during routine Worker redeployment. Wrangler deploy updates the Worker; it does not require dropping the database. Database deletion requires a separately reviewed backup and recovery plan.
