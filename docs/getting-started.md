@@ -161,7 +161,7 @@ Create these **repository secrets**:
 
 Use the bucket-scoped R2 credentials. The Cloudflare API token needs Workers Scripts Read/Write and D1 Edit. Do not add the GitHub App private key, App ID, installation ID or agent pepper to GitHub Actions.
 
-Create a GitHub Actions environment named production under Settings → Environments. Optionally require reviewers. The workflow validates pull requests and automatically applies Terraform on main after validation succeeds.
+Create a GitHub Actions environment named production under Settings → Environments. Optionally require reviewers. Set DEPLOY_ENABLED to true only after the initial local Terraform apply, post-provisioning Cloudflare Worker secrets, and all Actions variables/secrets are in place. Before that, the workflow validates but skips production apply. Once enabled, pushes to main automatically apply Terraform after validation succeeds.
 
 ## Change and redeploy
 
