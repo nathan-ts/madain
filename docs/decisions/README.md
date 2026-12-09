@@ -14,11 +14,13 @@ Madain is an independent service. MCP-compatible clients can use the gateway wit
 
 Workers host the HTTPS/MCP gateway; D1 stores identities, protected-path policy and audit metadata. Memory document bodies remain in GitHub. This minimizes the initial service footprint and is subject to current provider limits and actual workload.
 
-## ADR-003 — Terraform owns infrastructure
+## ADR-003 — Wrangler and GitHub Actions own deployment
 
-**Status:** Accepted
+**Status:** Accepted; supersedes the initial Terraform approach.
 
-Use HashiCorp Terraform and the official `cloudflare/cloudflare` provider to manage the D1 database, Worker, immutable Worker versions, bindings, secrets and traffic deployment. esbuild compiles TypeScript before Terraform runs. Cloudflare has no native Terraform D1 SQL-migration resource, so Terraform's `terraform_data` provisioner invokes the supported `cf d1 migrations apply` command and tracks migration-file changes. Wrangler is not part of the deployment lifecycle. Terraform state is private and must be encrypted/access-controlled because it contains secret inputs. This establishes a consistent infrastructure-as-code workflow.
+Use Wrangler as the single Cloudflare configuration, D1 migration and Worker deployment tool. Keep `wrangler.jsonc` as the committed source of truth for Worker settings and D1 bindings. Create the D1 database once with Wrangler, then apply numbered migrations using Wrangler's D1 migration ledger. GitHub Actions validates pull requests and automatically applies migrations and deploys validated pushes to `main`.
+
+Worker secrets are provisioned directly in Cloudflare with Wrangler and are not stored in source control or GitHub Actions. GitHub Actions holds only the Cloudflare deployment credentials. This removes Terraform state and a second infrastructure tool from a small single-Worker deployment. The trade-off is that Wrangler does not provide Terraform-style state, plans or general-purpose drift detection; database creation and secret provisioning remain explicit setup operations.
 
 ## ADR-004 — Stateless MCP Streamable HTTP
 
@@ -58,9 +60,11 @@ Gateway rules protect only clients using Madain. For data that must be inaccessi
 
 ## Official documentation checked 2026-12-09
 
-- Cloudflare IaC and Worker deployment model: https://developers.cloudflare.com/workers/platform/infrastructure-as-code/
-- Cloudflare D1 Terraform resource: https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs/resources/d1_database
+- Wrangler configuration: https://developers.cloudflare.com/workers/wrangler/configuration/
+- Wrangler D1 migrations: https://developers.cloudflare.com/d1/reference/migrations/
+- Wrangler D1 commands: https://developers.cloudflare.com/workers/wrangler/commands/d1/
+- Wrangler Worker deployment and secrets: https://developers.cloudflare.com/workers/wrangler/commands/workers/
 - Cloudflare MCP handler guidance: https://developers.cloudflare.com/agents/model-context-protocol/apis/handler-api/
 - Cloudflare remote MCP guide: https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/
 
-Documentation reviewed; npm install, Terraform init/validate, type-check, tests, build and live integration tests have not yet been run.
+Documentation reviewed. The repository has not yet been installed, type-checked, tested, built or deployed in this environment. The first GitHub Actions run will provide execution validation once the Cloudflare bootstrap configuration and credentials are in place.
