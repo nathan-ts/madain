@@ -4,12 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=build/index.js",
+    "build": "wrangler deploy --dry-run",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "db:migrations:apply": "wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler deploy"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
@@ -18,9 +20,9 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20261209.0",
-    "esbuild": "^0.25.0",
     "prettier": "^3.6.0",
     "typescript": "^5.9.0",
-    "vitest": "^3.2.0"
+    "vitest": "^3.2.0",
+    "wrangler": "^4.172.1"
   }
 }
