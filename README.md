@@ -1,10 +1,10 @@
 # Madain
 
-Madain is a Cloudflare Workers-based MCP gateway for controlled access to the configured private GitHub repository.
+Madain is a Cloudflare Workers-based MCP gateway for controlled access to a configured private GitHub repository.
 
 ## Start here
 
-- [Get started](docs/getting-started.md) — prerequisites, configuration and deployment.
+- [Get started](docs/getting-started.md) — prerequisites, Cloudflare setup, configuration and deployment.
 - [Architecture](docs/architecture.md) — system boundaries and request flow.
 - [Decision log](docs/decisions/README.md) — durable architectural decisions.
 - [Security model](docs/security-model.md) — identities, path authorization and threat boundaries.
@@ -12,8 +12,8 @@ Madain is a Cloudflare Workers-based MCP gateway for controlled access to the co
 
 ## Status
 
-**Scaffold initialized; not deployed and not yet security- or integration-tested.** Terraform manages Cloudflare resources, Worker versions, bindings and deployments. esbuild compiles the Worker bundle. Terraform orchestrates D1 SQL migrations through Cloudflare's migration CLI because the provider has no native D1 migration resource.
+**Scaffold initialized; not deployed and not yet security- or integration-tested.** Wrangler is the sole Cloudflare configuration, database-migration and deployment tool. GitHub Actions runs validation on pull requests and deploys validated changes pushed to `main`.
 
-No production credentials or protected-path registry belong in this repository. Terraform state must be protected because it contains secret inputs.
+No production credentials or protected-path registry belong in this repository. Cloudflare Worker secrets are provisioned separately and are not stored in GitHub Actions or source control.
 
 Madain is an independent gateway for MCP-compatible clients.
