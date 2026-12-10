@@ -14,7 +14,7 @@ No HCP Terraform account is required. Terraform state uses Cloudflare R2.
 ### Local software
 
 - Git.
-- Node.js 22.12.0+ with npm: https://nodejs.org/
+- Node.js 22.22.1 with npm: https://nodejs.org/ (pinned in `.node-version`)
 - Terraform 1.10+: https://developer.hashicorp.com/terraform/install
 - Cloudflare CLI: npm install --global cf@1. Docs: https://developers.cloudflare.com/cf/get-started/
 

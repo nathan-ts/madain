@@ -8,14 +8,14 @@ function base64url(bytes: Uint8Array): string {
   return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
 
-function derLength(length: number): Uint8Array {
+function derLength(length: number): Uint8Array<ArrayBuffer> {
   if (length < 128) return new Uint8Array([length]);
   const bytes: number[] = [];
   for (let n = length; n > 0; n = Math.floor(n / 256)) bytes.unshift(n & 255);
   return new Uint8Array([0x80 | bytes.length, ...bytes]);
 }
 
-function pkcs1ToPkcs8(pkcs1: Uint8Array): Uint8Array {
+function pkcs1ToPkcs8(pkcs1: Uint8Array<ArrayBufferLike>): Uint8Array<ArrayBuffer> {
   const algorithm = new Uint8Array([0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00]);
   const version = new Uint8Array([0x02,0x01,0x00]);
   const octet = new Uint8Array([0x04,...derLength(pkcs1.length),...pkcs1]);

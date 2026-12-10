@@ -3,8 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22 <23"
+  },
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --platform=browser --format=esm --target=es2022 --outfile=build/index.js",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=es2022 --outfile=build/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -17,7 +20,7 @@
     "zod": "^4.1.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20261209.0",
+    "@cloudflare/workers-types": "^5.20261208.1",
     "esbuild": "^0.25.0",
     "prettier": "^3.6.0",
     "typescript": "^5.9.0",
