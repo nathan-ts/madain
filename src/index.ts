@@ -5,7 +5,24 @@ import { authenticate } from "./auth";
 import { audit } from "./audit";
 import { getContents } from "./github";
 import { canAccess, canEnumerateEntry, normalizeRepoPath } from "./path-policy";
-import type { Agent, Env, PathRule } from "./types";
+import {
+  validateClientSecret,
+  getClientById,
+  validateRedirectUri,
+  validateScopes,
+  createAuthCode,
+  consumeAuthCode,
+  verifyPKCE,
+  createAccessToken,
+  createRefreshToken,
+  validateAccessToken,
+  revokeAccessToken,
+  revokeRefreshToken,
+  refreshAccessToken,
+  buildAuthorizationServerMetadata,
+  buildJWKS,
+} from "./oauth";
+import type { Agent, Env, PathRule, OAuthClient } from "./types";
 
 async function loadRules(env: Env): Promise<PathRule[]> {
   const result = await env.DB.prepare(
@@ -26,6 +43,11 @@ async function loadRules(env: Env): Promise<PathRule[]> {
 function hasScope(agent: Agent, scope: string): boolean {
   const scopes: unknown = JSON.parse(agent.scopes_json);
   return Array.isArray(scopes) && scopes.includes(scope);
+}
+
+function getBaseUrl(request: Request): string {
+  const url = new URL(request.url);
+  return `${url.protocol}//${url.host}`;
 }
 
 function createServer(env: Env, agent: Agent) {
@@ -101,19 +123,350 @@ function createServer(env: Env, agent: Agent) {
   return server;
 }
 
+async function handleOAuthMetadata(request: Request, env: Env): Promise<Response> {
+  const baseUrl = getBaseUrl(request);
+  return Response.json(buildAuthorizationServerMetadata(baseUrl));
+}
+
+async function handleJWKS(request: Request): Promise<Response> {
+  return Response.json(buildJWKS());
+}
+
+async function handleOAuthRegister(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+  }
+  
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
+  }
+  
+  const redirectUris = body.redirect_uris;
+  if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.some((u) => typeof u !== "string")) {
+    return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
+  }
+  
+  const grantTypes = body.grant_types;
+  if (grantTypes !== undefined && (!Array.isArray(grantTypes) || grantTypes.some((g) => typeof g !== "string"))) {
+    return Response.json({ error: "invalid_grant_type" }, { status: 400 });
+  }
+  
+  const scopes = body.scope;
+  let scopeList: string[];
+  if (typeof scopes === "string") {
+    scopeList = scopes.split(" ").filter(Boolean);
+  } else if (Array.isArray(scopes)) {
+    scopeList = scopes.filter((s) => typeof s === "string");
+  } else {
+    scopeList = ["memory:read"];
+  }
+  
+  const validScopes = scopeList.filter((s) => ["memory:read", "memory:write"].includes(s));
+  if (validScopes.length === 0) {
+    return Response.json({ error: "invalid_scope" }, { status: 400 });
+  }
+  
+  const clientId = "mc_" + crypto.randomUUID().replace(/-/g, "").slice(0, 32);
+  const clientSecret = "mcs_" + crypto.randomUUID().replace(/-/g, "").slice(0, 43);
+  
+  const agentId = "dyn_" + crypto.randomUUID().replace(/-/g, "").slice(0, 56);
+  const displayName = `Dynamic client ${clientId}`;
+  const rootPath = `dynamic_${clientId}`;
+  const dummyTokenHash = "dyn_" + crypto.randomUUID().replace(/-/g, "").slice(0, 64);
+  
+  const { sha256 } = await import("./oauth");
+  const clientSecretHash = await sha256(env.AGENT_TOKEN_PEPPER + ":" + clientSecret);
+  
+  const now = new Date().toISOString();
+  
+  await env.DB.prepare(
+    `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'active', ?)`
+  ).bind(agentId, displayName, dummyTokenHash, rootPath, JSON.stringify(validScopes), now).run();
+  
+  await env.DB.prepare(
+    `INSERT INTO oauth_clients (client_id, agent_id, client_secret_hash, redirect_uris_json, grant_types_json, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`
+  ).bind(clientId, agentId, clientSecretHash, JSON.stringify(redirectUris), JSON.stringify(grantTypes ?? ["authorization_code", "refresh_token"]), JSON.stringify(validScopes), now).run();
+  
+  return Response.json({
+    client_id: clientId,
+    client_secret: clientSecret,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    client_secret_expires_at: 0,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes ?? ["authorization_code", "refresh_token"],
+    scope: validScopes.join(" "),
+    token_endpoint_auth_method: "client_secret_post",
+  }, { status: 201 });
+}
+
+async function handleOAuthAuthorize(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
+  }
+  
+  const url = new URL(request.url);
+  const clientId = url.searchParams.get("client_id");
+  const redirectUri = url.searchParams.get("redirect_uri");
+  const responseType = url.searchParams.get("response_type");
+  const scope = url.searchParams.get("scope");
+  const state = url.searchParams.get("state");
+  const codeChallenge = url.searchParams.get("code_challenge");
+  const codeChallengeMethod = url.searchParams.get("code_challenge_method");
+  
+  if (!clientId || !redirectUri || responseType !== "code") {
+    const errorUrl = new URL(redirectUri ?? "/");
+    errorUrl.searchParams.set("error", "invalid_request");
+    if (state) errorUrl.searchParams.set("state", state);
+    return Response.redirect(errorUrl.toString(), 302);
+  }
+  
+  const client = await getClientById(env, clientId);
+  if (!client) {
+    const errorUrl = new URL(redirectUri);
+    errorUrl.searchParams.set("error", "unauthorized_client");
+    if (state) errorUrl.searchParams.set("state", state);
+    return Response.redirect(errorUrl.toString(), 302);
+  }
+  
+  if (!(await validateRedirectUri(client, redirectUri))) {
+    const errorUrl = new URL(redirectUri);
+    errorUrl.searchParams.set("error", "invalid_redirect_uri");
+    if (state) errorUrl.searchParams.set("state", state);
+    return Response.redirect(errorUrl.toString(), 302);
+  }
+  
+  const requestedScopes = scope ? scope.split(" ").filter(Boolean) : ["memory:read"];
+  const validatedScopes = await validateScopes(client, requestedScopes);
+  if (validatedScopes.length === 0) {
+    const errorUrl = new URL(redirectUri);
+    errorUrl.searchParams.set("error", "invalid_scope");
+    if (state) errorUrl.searchParams.set("state", state);
+    return Response.redirect(errorUrl.toString(), 302);
+  }
+  
+  const pkceChallenge = codeChallenge ?? null;
+  const pkceChallengeMethod = (codeChallengeMethod === "S256" || codeChallengeMethod === "plain") ? codeChallengeMethod : null;
+  
+  if (pkceChallenge && !pkceChallengeMethod) {
+    const errorUrl = new URL(redirectUri);
+    errorUrl.searchParams.set("error", "invalid_request");
+    if (state) errorUrl.searchParams.set("state", state);
+    return Response.redirect(errorUrl.toString(), 302);
+  }
+  
+  const authCode = await createAuthCode(env, client, redirectUri, validatedScopes, pkceChallenge, pkceChallengeMethod);
+  
+  const redirectUrl = new URL(redirectUri);
+  redirectUrl.searchParams.set("code", authCode);
+  if (state) redirectUrl.searchParams.set("state", state);
+  
+  return Response.redirect(redirectUrl.toString(), 302);
+}
+
+async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+  }
+  
+  let body: Record<string, unknown>;
+  try {
+    const contentType = request.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      body = await request.json();
+    } else {
+      const formData = await request.formData();
+      body = {};
+      const entries = (formData as unknown as Map<string, string>).entries();
+      for (const [key, value] of entries) {
+        body[key] = value;
+      }
+    }
+  } catch {
+    return Response.json({ error: "invalid_request" }, { status: 400 });
+  }
+  
+  const grantType = body.grant_type;
+  if (!grantType || typeof grantType !== "string") {
+    return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+  }
+  
+  let clientId: string | undefined;
+  let clientSecret: string | undefined;
+  
+  const authHeader = request.headers.get("authorization");
+  if (authHeader?.startsWith("Basic ")) {
+    const credentials = atob(authHeader.slice(6));
+    const colonIndex = credentials.indexOf(":");
+    if (colonIndex > 0) {
+      clientId = credentials.slice(0, colonIndex);
+      clientSecret = credentials.slice(colonIndex + 1);
+    }
+  }
+  
+  if (!clientId) clientId = body.client_id as string | undefined;
+  if (!clientSecret) clientSecret = body.client_secret as string | undefined;
+  
+  if (!clientId || !clientSecret) {
+    return Response.json({ error: "invalid_client" }, { status: 401 });
+  }
+  
+  const client = await validateClientSecret(env, clientId, clientSecret);
+  if (!client) {
+    return Response.json({ error: "invalid_client" }, { status: 401 });
+  }
+  
+  if (grantType === "authorization_code") {
+    const code = body.code as string | undefined;
+    const redirectUri = body.redirect_uri as string | undefined;
+    const codeVerifier = body.code_verifier as string | undefined;
+    
+    if (!code || !redirectUri) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    const authCode = await consumeAuthCode(env, code);
+    if (!authCode) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    if (authCode.client_id !== clientId) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    if (authCode.redirect_uri !== redirectUri) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    if (authCode.pkce_challenge && !await verifyPKCE(authCode, codeVerifier ?? "")) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    const scopes = JSON.parse(authCode.scopes_json);
+    const agent = await env.DB.prepare(
+      `SELECT agent_id, display_name, token_hash, root_path, scopes_json, status
+       FROM agents WHERE agent_id = ? AND status = 'active' LIMIT 1`
+    ).bind(authCode.agent_id).first<Agent>();
+    
+    if (!agent) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    const { token: accessToken, expiresAt } = await createAccessToken(env, client, agent, scopes);
+    const { token: refreshToken } = await createRefreshToken(env, client, agent, scopes);
+    
+    return Response.json({
+      access_token: accessToken,
+      token_type: "Bearer",
+      expires_in: 3600,
+      refresh_token: refreshToken,
+      scope: scopes.join(" "),
+    });
+  }
+  
+  if (grantType === "refresh_token") {
+    const refreshToken = body.refresh_token as string | undefined;
+    const scope = body.scope as string | undefined;
+    
+    if (!refreshToken) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    const requestedScopes = scope ? scope.split(" ").filter(Boolean) : [];
+    const result = await refreshAccessToken(env, refreshToken, client, requestedScopes);
+    
+    if (!result) {
+      return Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+    
+    const response: Record<string, unknown> = {
+      access_token: result.accessToken,
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: requestedScopes.length > 0 ? requestedScopes.join(" ") : JSON.parse((await env.DB.prepare(
+        `SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ?`
+      ).bind(result.newRefreshTokenHash ?? "").first<{ scopes_json: string }>())?.scopes_json ?? "[]").join(" "),
+    };
+    
+    if (result.newRefreshToken) {
+      response.refresh_token = result.newRefreshToken;
+    }
+    
+    return Response.json(response);
+  }
+  
+  return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+}
+
+async function handleOAuthRevoke(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+  }
+  
+  let body: Record<string, unknown>;
+  try {
+    const contentType = request.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      body = await request.json();
+    } else {
+      const formData = await request.formData();
+      body = {};
+      const entries = (formData as unknown as Map<string, string>).entries();
+      for (const [key, value] of entries) {
+        body[key] = value;
+      }
+    }
+  } catch {
+    return Response.json({ error: "invalid_request" }, { status: 400 });
+  }
+  
+  const token = body.token as string | undefined;
+  const tokenTypeHint = body.token_type_hint as string | undefined;
+  
+  if (!token) {
+    return new Response(null, { status: 200 });
+  }
+  
+  let revoked = false;
+  
+  if (!tokenTypeHint || tokenTypeHint === "access_token") {
+    revoked = await revokeAccessToken(env, token) || revoked;
+  }
+  
+  if (!tokenTypeHint || tokenTypeHint === "refresh_token") {
+    revoked = await revokeRefreshToken(env, token) || revoked;
+  }
+  
+  return new Response(null, { status: 200 });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/health") return Response.json({ status: "ok", service: "madain" });
-    if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
-    if (!["POST","GET","DELETE"].includes(request.method)) return new Response("Method not allowed", { status: 405 });
+    
     try {
+      if (url.pathname === "/health") return Response.json({ status: "ok", service: "madain" });
+      if (url.pathname === "/.well-known/oauth-authorization-server") return handleOAuthMetadata(request, env);
+      if (url.pathname === "/.well-known/jwks.json") return handleJWKS(request);
+      if (url.pathname === "/oauth/register") return handleOAuthRegister(request, env);
+      if (url.pathname === "/oauth/authorize") return handleOAuthAuthorize(request, env);
+      if (url.pathname === "/oauth/token") return handleOAuthToken(request, env);
+      if (url.pathname === "/oauth/revoke") return handleOAuthRevoke(request, env);
+      
+      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
+      if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response("Method not allowed", { status: 405 });
+      
       const agent = await authenticate(request, env);
-      if (!agent) return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+      if (!agent) return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="madain"' } });
       await loadRules(env);
       return createMcpHandler(() => createServer(env, agent))(request, env, ctx);
-    } catch {
-      return new Response("Gateway unavailable", { status: 503 });
+    } catch (error) {
+      console.error("Worker error:", error);
+      return Response.json({ error: "internal_error", message: error instanceof Error ? error.message : String(error) }, { status: 500 });
     }
   }
 };

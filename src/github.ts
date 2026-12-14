@@ -49,15 +49,18 @@ export async function githubRequest(env: Env, path: string, init: RequestInit = 
   const jwt = await appJwt(env);
   const tokenResponse = await fetch(API + "/app/installations/" + encodeURIComponent(env.GITHUB_APP_INSTALLATION_ID) + "/access_tokens", {
     method: "POST",
-    headers: { Authorization: "Bearer " + jwt, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
+    headers: { Authorization: "Bearer " + jwt, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "madain-worker" }
   });
-  if (!tokenResponse.ok) throw new Error("GITHUB_INSTALLATION_TOKEN_FAILED");
+  if (!tokenResponse.ok) {
+    const errorText = await tokenResponse.text();
+    throw new Error("GITHUB_INSTALLATION_TOKEN_FAILED: " + tokenResponse.status + " " + errorText);
+  }
   const tokenData = await tokenResponse.json() as { token: string };
   return fetch(API + path, {
     ...init,
     headers: {
       Accept: "application/vnd.github+json", Authorization: "Bearer " + tokenData.token,
-      "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json", ...(init.headers ?? {})
+      "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json", "User-Agent": "madain-worker", ...(init.headers ?? {})
     }
   });
 }

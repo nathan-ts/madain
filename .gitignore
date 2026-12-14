@@ -17,3 +17,4 @@ coverage/
 dist/
 .DS_Store
 Thumbs.db
+*.pem

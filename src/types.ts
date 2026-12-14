@@ -23,3 +23,40 @@ export interface PathRule {
   enabled: number;
   reason: string;
 }
+export interface OAuthClient {
+  client_id: string;
+  agent_id: string;
+  client_secret_hash: string;
+  redirect_uris_json: string;
+  grant_types_json: string;
+  scopes_json: string;
+  status: "active" | "revoked";
+}
+export interface OAuthAuthCode {
+  code: string;
+  client_id: string;
+  agent_id: string;
+  redirect_uri: string;
+  scopes_json: string;
+  pkce_challenge: string | null;
+  pkce_challenge_method: string | null;
+  expires_at: string;
+  consumed_at: string | null;
+}
+export interface OAuthAccessToken {
+  token_hash: string;
+  client_id: string;
+  agent_id: string;
+  scopes_json: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+export interface OAuthRefreshToken {
+  token_hash: string;
+  client_id: string;
+  agent_id: string;
+  scopes_json: string;
+  expires_at: string;
+  revoked_at: string | null;
+  replaced_by_hash: string | null;
+}
