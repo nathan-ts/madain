@@ -5,6 +5,7 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY: string;
   GITHUB_APP_INSTALLATION_ID: string;
   AGENT_TOKEN_PEPPER: string;
+  PROPOSAL_WORKFLOW_ID: string;
 }
 export interface Agent {
   agent_id: string;

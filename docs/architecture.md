@@ -35,8 +35,9 @@ This is a narrow migration-execution exception: Terraform remains the infrastruc
 ## Authorization model
 
 - Each agent identity maps to a designated repository root.
-- Reads are allowed by default except protected-path rules.
+- Reads are default-denied outside the agent's own root and `shared/**`; protected-path rules are the explicit-grant path.
 - Writes are limited to the agent's own root and shared/**.
+- Dynamic OAuth client registration is disabled; agents/clients are provisioned out of band. Authorization codes require PKCE (S256).
 - Protected rules override defaults with separate read/write allowlists.
 - Most-specific matching protected rule takes precedence; empty allowlist denies all.
 - Real protected-path entries and agent records live only in D1.

@@ -18,7 +18,8 @@ The initial scaffold has no safe token enrollment, rotation or administrative re
 
 - Identity-to-root mapping is fixed for the agent.
 - Writes are limited to its own root and `shared/**`.
-- Reads are allowed by default except protected paths.
+- Dynamic client registration is disabled and authorization codes require PKCE (S256). The authorize endpoint still has no owner consent step — put it behind owner authentication (e.g. Cloudflare Access) before enrolling new clients.
+- Reads are default-denied outside the agent's own root and `shared/**`; an allowlist rule is required for any other path.
 - Enabled protected rules override defaults; most-specific match wins.
 - Separate explicit read/write allowlists; empty lists deny all.
 - Policy is loaded from D1 for each operation; unavailable or malformed policy fails closed.

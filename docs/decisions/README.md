@@ -54,6 +54,12 @@ Each agent has an individual revocable token mapped to a fixed root and scopes. 
 
 Default reads are allowed except protected paths. Default writes are limited to the agent's own folder and shared/**. Protected rules override defaults with separate read/write allowlists. Real rules live only in D1.
 
+## ADR-012 — Default-deny reads, no dynamic registration, mandatory PKCE
+
+**Status:** Accepted (2026-12-18 security fix; supersedes the default-read part of ADR-009)
+
+A live review found open dynamic registration plus default-allow reads let an unauthenticated caller mint an agent and read most of the repository. Reads are now default-denied outside the agent root and `shared/**` (allowlist rules grant exceptions), `/oauth/register` returns 403 and is no longer advertised, and authorization codes require PKCE S256. Protected-resource metadata is published for MCP OAuth discovery. Remaining gap: `/oauth/authorize` has no owner consent step and should sit behind owner authentication before new clients are enrolled.
+
 ## ADR-010 — Public source, private policy
 
 **Status:** Accepted

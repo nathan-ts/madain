@@ -52,7 +52,7 @@ resource "cloudflare_workers_script" "madain" {
 
   compatibility_date  = var.compatibility_date
   compatibility_flags = ["nodejs_compat"]
-  keep_bindings        = ["secret_text"]
+  keep_bindings       = ["secret_text"]
 
   bindings = [
     {

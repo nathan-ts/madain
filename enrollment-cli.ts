@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
  * Madain Operator Enrollment CLI
- * 
+ *
  * Creates/revokes/rotates D1 agents and OAuth client registrations.
  * Run with: node enrollment-cli.js <command> [args]
- * 
+ *
  * Requires environment variables:
  * - CLOUDFLARE_ACCOUNT_ID
  * - CLOUDFLARE_API_TOKEN (with D1 Edit permission)
@@ -20,7 +20,12 @@ const D1_DATABASE_ID = process.env.MADAIN_D1_DATABASE_ID;
 const D1_DATABASE_NAME = process.env.MADAIN_D1_DATABASE_NAME;
 const AGENT_TOKEN_PEPPER = process.env.AGENT_TOKEN_PEPPER;
 
-if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_API_TOKEN || (!D1_DATABASE_ID && !D1_DATABASE_NAME) || !AGENT_TOKEN_PEPPER) {
+if (
+  !CLOUDFLARE_ACCOUNT_ID ||
+  !CLOUDFLARE_API_TOKEN ||
+  (!D1_DATABASE_ID && !D1_DATABASE_NAME) ||
+  !AGENT_TOKEN_PEPPER
+) {
   console.error("Missing required environment variables:");
   console.error("  CLOUDFLARE_ACCOUNT_ID");
   console.error("  CLOUDFLARE_API_TOKEN");
@@ -31,19 +36,22 @@ if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_API_TOKEN || (!D1_DATABASE_ID && !D1_D
 
 const D1_API_BASE = `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database`;
 
-async function d1Query(sql: string, params: unknown[] = []): Promise<unknown[]> {
-  const databaseId = D1_DATABASE_ID || await resolveDatabaseId();
+async function d1Query(
+  sql: string,
+  params: unknown[] = [],
+): Promise<unknown[]> {
+  const databaseId = D1_DATABASE_ID || (await resolveDatabaseId());
   const url = `${D1_API_BASE}/${databaseId}/query`;
-  
+
   const response = await fetch(url, {
     method: "POST",
     headers: {
-      "Authorization": `Bearer ${CLOUDFLARE_API_TOKEN}`,
+      Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ sql, params }),
   });
-  
+
   const data = await response.json();
   if (!data.success) {
     throw new Error(`D1 query failed: ${JSON.stringify(data.errors)}`);
@@ -54,17 +62,20 @@ async function d1Query(sql: string, params: unknown[] = []): Promise<unknown[]> 
 let cachedDatabaseId: string | null = null;
 async function resolveDatabaseId(): Promise<string> {
   if (cachedDatabaseId) return cachedDatabaseId;
-  
+
   const url = `https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database`;
   const response = await fetch(url, {
-    headers: { "Authorization": `Bearer ${CLOUDFLARE_API_TOKEN}` },
+    headers: { Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}` },
   });
   const data = await response.json();
-  if (!data.success) throw new Error(`Failed to list databases: ${JSON.stringify(data.errors)}`);
-  
-  const db = data.result.find((d: { name: string }) => d.name === D1_DATABASE_NAME);
+  if (!data.success)
+    throw new Error(`Failed to list databases: ${JSON.stringify(data.errors)}`);
+
+  const db = data.result.find(
+    (d: { name: string }) => d.name === D1_DATABASE_NAME,
+  );
   if (!db) throw new Error(`Database ${D1_DATABASE_NAME} not found`);
-  
+
   cachedDatabaseId = db.uuid;
   return cachedDatabaseId;
 }
@@ -101,38 +112,59 @@ function addDays(date: Date, days: number): Date {
 
 async function cmdCreateAgent(args: string[]) {
   if (args.length < 3) {
-    console.error("Usage: create-agent <agent_id> <display_name> <root_path> [scopes_json]");
-    console.error("Example: create-agent test-agent 'Test Agent' test-agent '[\"memory:read\"]'");
+    console.error(
+      "Usage: create-agent <agent_id> <display_name> <root_path> [scopes_json]",
+    );
+    console.error(
+      "Example: create-agent test-agent 'Test Agent' test-agent '[\"memory:read\"]'",
+    );
     process.exit(1);
   }
-  
-  const [agentId, displayName, rootPath, scopesJson = '["memory:read","memory:write"]'] = args;
-  
+
+  const [
+    agentId,
+    displayName,
+    rootPath,
+    scopesJson = '["memory:read","memory:write"]',
+  ] = args;
+
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(agentId)) {
     console.error("Invalid agent_id: must match ^[a-z0-9][a-z0-9_-]{0,63}$");
     process.exit(1);
   }
-  
+
   let scopes: string[];
   try {
     scopes = JSON.parse(scopesJson);
-    if (!Array.isArray(scopes) || scopes.some(s => !["memory:read", "memory:write"].includes(s))) {
+    if (
+      !Array.isArray(scopes) ||
+      scopes.some((s) => !["memory:read", "memory:write"].includes(s))
+    ) {
       throw new Error();
     }
   } catch {
-    console.error("Invalid scopes_json: must be JSON array of 'memory:read' and/or 'memory:write'");
+    console.error(
+      "Invalid scopes_json: must be JSON array of 'memory:read' and/or 'memory:write'",
+    );
     process.exit(1);
   }
-  
+
   const token = randomBytes(32).toString("base64url");
   const tokenHash = hashSecret(AGENT_TOKEN_PEPPER, token);
-  
+
   await d1Query(
     `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
      VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-    [agentId, displayName, tokenHash, rootPath, JSON.stringify(scopes), nowISO()]
+    [
+      agentId,
+      displayName,
+      tokenHash,
+      rootPath,
+      JSON.stringify(scopes),
+      nowISO(),
+    ],
   );
-  
+
   console.log(`Agent created:`);
   console.log(`  agent_id: ${agentId}`);
   console.log(`  display_name: ${displayName}`);
@@ -143,43 +175,66 @@ async function cmdCreateAgent(args: string[]) {
 
 async function cmdCreateOAuthClient(args: string[]) {
   if (args.length < 1) {
-    console.error("Usage: create-oauth-client <agent_id> [redirect_uris_json] [scopes_json]");
-    console.error("Example: create-oauth-client test-agent '[\"http://localhost:3000/callback\"]' '[\"memory:read\"]'");
+    console.error(
+      "Usage: create-oauth-client <agent_id> [redirect_uris_json] [scopes_json]",
+    );
+    console.error(
+      "Example: create-oauth-client test-agent '[\"http://localhost:3000/callback\"]' '[\"memory:read\"]'",
+    );
     process.exit(1);
   }
-  
-  const [agentId, redirectUrisJson = '[]', scopesJson = '["memory:read","memory:write"]'] = args;
-  
-  const agent = await d1Query("SELECT agent_id FROM agents WHERE agent_id = ? AND status = 'active'", [agentId]);
+
+  const [
+    agentId,
+    redirectUrisJson = "[]",
+    scopesJson = '["memory:read","memory:write"]',
+  ] = args;
+
+  const agent = await d1Query(
+    "SELECT agent_id FROM agents WHERE agent_id = ? AND status = 'active'",
+    [agentId],
+  );
   if (!agent.length) {
     console.error(`Agent ${agentId} not found or not active`);
     process.exit(1);
   }
-  
+
   let redirectUris: string[];
   let scopes: string[];
   try {
     redirectUris = JSON.parse(redirectUrisJson);
     scopes = JSON.parse(scopesJson);
-    if (!Array.isArray(redirectUris) || !Array.isArray(scopes) || 
-        scopes.some(s => !["memory:read", "memory:write"].includes(s))) {
+    if (
+      !Array.isArray(redirectUris) ||
+      !Array.isArray(scopes) ||
+      scopes.some((s) => !["memory:read", "memory:write"].includes(s))
+    ) {
       throw new Error();
     }
   } catch {
-    console.error("Invalid JSON: redirect_uris_json and scopes_json must be arrays");
+    console.error(
+      "Invalid JSON: redirect_uris_json and scopes_json must be arrays",
+    );
     process.exit(1);
   }
-  
+
   const clientId = generateClientId();
   const clientSecret = generateClientSecret();
   const clientSecretHash = hashSecret(AGENT_TOKEN_PEPPER, clientSecret);
-  
+
   await d1Query(
     `INSERT INTO oauth_clients (client_id, agent_id, client_secret_hash, redirect_uris_json, grant_types_json, scopes_json, status, created_at)
      VALUES (?, ?, ?, ?, '["authorization_code","refresh_token"]', ?, 'active', ?)`,
-    [clientId, agentId, clientSecretHash, JSON.stringify(redirectUris), JSON.stringify(scopes), nowISO()]
+    [
+      clientId,
+      agentId,
+      clientSecretHash,
+      JSON.stringify(redirectUris),
+      JSON.stringify(scopes),
+      nowISO(),
+    ],
   );
-  
+
   console.log(`OAuth client created:`);
   console.log(`  client_id: ${clientId}`);
   console.log(`  client_secret (save this - shown once): ${clientSecret}`);
@@ -193,19 +248,19 @@ async function cmdRevokeAgent(args: string[]) {
     console.error("Usage: revoke-agent <agent_id>");
     process.exit(1);
   }
-  
+
   const [agentId] = args;
-  
+
   await d1Query(
     `UPDATE agents SET status = 'revoked', revoked_at = ? WHERE agent_id = ?`,
-    [nowISO(), agentId]
+    [nowISO(), agentId],
   );
-  
+
   await d1Query(
     `UPDATE oauth_clients SET status = 'revoked', revoked_at = ? WHERE agent_id = ?`,
-    [nowISO(), agentId]
+    [nowISO(), agentId],
   );
-  
+
   console.log(`Agent ${agentId} and associated OAuth clients revoked`);
 }
 
@@ -214,14 +269,14 @@ async function cmdRevokeOAuthClient(args: string[]) {
     console.error("Usage: revoke-oauth-client <client_id>");
     process.exit(1);
   }
-  
+
   const [clientId] = args;
-  
+
   await d1Query(
     `UPDATE oauth_clients SET status = 'revoked', revoked_at = ? WHERE client_id = ?`,
-    [nowISO(), clientId]
+    [nowISO(), clientId],
   );
-  
+
   console.log(`OAuth client ${clientId} revoked`);
 }
 
@@ -230,26 +285,26 @@ async function cmdRotateOAuthSecret(args: string[]) {
     console.error("Usage: rotate-oauth-secret <client_id>");
     process.exit(1);
   }
-  
+
   const [clientId] = args;
-  
+
   const client = await d1Query(
-    "SELECT client_id, agent_id FROM oauth_clients WHERE client_id = ? AND status = 'active'", 
-    [clientId]
+    "SELECT client_id, agent_id FROM oauth_clients WHERE client_id = ? AND status = 'active'",
+    [clientId],
   );
   if (!client.length) {
     console.error(`Active OAuth client ${clientId} not found`);
     process.exit(1);
   }
-  
+
   const newSecret = generateClientSecret();
   const newSecretHash = hashSecret(AGENT_TOKEN_PEPPER, newSecret);
-  
+
   await d1Query(
     `UPDATE oauth_clients SET client_secret_hash = ? WHERE client_id = ?`,
-    [newSecretHash, clientId]
+    [newSecretHash, clientId],
   );
-  
+
   console.log(`OAuth client secret rotated:`);
   console.log(`  client_id: ${clientId}`);
   console.log(`  new client_secret (save this - shown once): ${newSecret}`);
@@ -257,40 +312,54 @@ async function cmdRotateOAuthSecret(args: string[]) {
 
 async function cmdListAgents() {
   const agents = await d1Query(
-    "SELECT agent_id, display_name, root_path, scopes_json, status, created_at FROM agents ORDER BY created_at DESC"
+    "SELECT agent_id, display_name, root_path, scopes_json, status, created_at FROM agents ORDER BY created_at DESC",
   );
-  
+
   console.log("Agents:");
   for (const a of agents) {
-    console.log(`  ${a.agent_id} | ${a.display_name} | ${a.root_path} | ${a.scopes_json} | ${a.status} | ${a.created_at}`);
+    console.log(
+      `  ${a.agent_id} | ${a.display_name} | ${a.root_path} | ${a.scopes_json} | ${a.status} | ${a.created_at}`,
+    );
   }
 }
 
 async function cmdListOAuthClients(args: string[]) {
   const agentId = args[0];
-  let query = "SELECT client_id, agent_id, redirect_uris_json, scopes_json, status, created_at FROM oauth_clients";
+  let query =
+    "SELECT client_id, agent_id, redirect_uris_json, scopes_json, status, created_at FROM oauth_clients";
   const params: unknown[] = [];
   if (agentId) {
     query += " WHERE agent_id = ?";
     params.push(agentId);
   }
   query += " ORDER BY created_at DESC";
-  
+
   const clients = await d1Query(query, params);
-  
+
   console.log("OAuth Clients:");
   for (const c of clients) {
-    console.log(`  ${c.client_id} | ${c.agent_id} | ${c.redirect_uris_json} | ${c.scopes_json} | ${c.status} | ${c.created_at}`);
+    console.log(
+      `  ${c.client_id} | ${c.agent_id} | ${c.redirect_uris_json} | ${c.scopes_json} | ${c.status} | ${c.created_at}`,
+    );
   }
 }
 
 async function cmdSeedTestAgent() {
   console.log("Seeding test agent 'test-agent' with read-only access...");
-  
-  await cmdCreateAgent(["test-agent", "Test Agent", "test-agent", '["memory:read"]']);
-  
-  await cmdCreateOAuthClient(["test-agent", '["http://localhost:3000/callback"]', '["memory:read"]']);
-  
+
+  await cmdCreateAgent([
+    "test-agent",
+    "Test Agent",
+    "test-agent",
+    '["memory:read"]',
+  ]);
+
+  await cmdCreateOAuthClient([
+    "test-agent",
+    '["http://localhost:3000/callback"]',
+    '["memory:read"]',
+  ]);
+
   console.log("\nTest agent 'test-agent' seeded successfully.");
   console.log("Configure your MCP client with:");
   console.log("  Server URL: <worker-url>/mcp");
@@ -311,13 +380,17 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
 
 async function main() {
   const [, , command, ...args] = process.argv;
-  
+
   if (!command || !commands[command]) {
     console.error("Madain Operator Enrollment CLI");
     console.error("");
     console.error("Commands:");
-    console.error("  create-agent <agent_id> <display_name> <root_path> [scopes_json]");
-    console.error("  create-oauth-client <agent_id> [redirect_uris_json] [scopes_json]");
+    console.error(
+      "  create-agent <agent_id> <display_name> <root_path> [scopes_json]",
+    );
+    console.error(
+      "  create-oauth-client <agent_id> [redirect_uris_json] [scopes_json]",
+    );
     console.error("  revoke-agent <agent_id>");
     console.error("  revoke-oauth-client <client_id>");
     console.error("  rotate-oauth-secret <client_id>");
@@ -326,11 +399,13 @@ async function main() {
     console.error("  seed-test-agent");
     process.exit(1);
   }
-  
+
   try {
     await commands[command](args);
   } catch (error) {
-    console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(
+      `Error: ${error instanceof Error ? error.message : String(error)}`,
+    );
     process.exit(1);
   }
 }

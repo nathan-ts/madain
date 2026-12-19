@@ -4,7 +4,7 @@
 
 **Sources reviewed:** this repository's `docs/architecture.md`, `docs/security-model.md`, `docs/getting-started.md`, `docs/operations.md`, `docs/decisions/README.md` (ADR-001…011), `src/`, `test/`, `infrastructure/terraform/`, and its CI/deploy workflow.
 
-**Status of the code:** read-only gateway. Implemented: OAuth 2.1 authorization server (metadata, registration, authorize, token, revoke, JWKS), per-client agent identity, operator enrollment CLI, `whoami`, `memory_read`, `memory_list`. Not implemented: write/proposal tools, `memory_search`, update/delete — the `memory:write` scope currently grants no tool. Nothing is done until verified.
+**Status of the code:** read-only gateway with hardening + write-path code implemented. OAuth 2.1 server hardened: mandatory PKCE S256, dynamic client registration disabled (403), protected-resource metadata published, default-deny reads outside agent root and `shared/**`. Implemented: OAuth metadata/authorize/token/revoke/JWKS/protected-resource-metadata, per-client agent identity, operator enrollment CLI, `whoami`, `memory_read`, `memory_list`. Write-path code (`propose_memory_update`, `get_proposal_status`, D1 `proposals` table, GitHub workflow dispatch) is implemented but blocked on W2/W3/W4 infrastructure. Not yet verified live: write/proposal tools, `memory_search`, update/delete. Nothing is done until verified.
 
 ## Confirmed decisions (owner, 2026-12-10)
 
@@ -66,7 +66,7 @@ Contents: write.
 - [x] Verified under 22.22.1: `npm install`, `typecheck`, `test` (14/14), `build`, `terraform validate`. Scaffold defects fixed en route: nonexistent `@cloudflare/workers-types` pin `^4.20261209.0` → `^5.20261208.1` (+ `Uint8Array<ArrayBuffer>` annotations in `src/github.ts`); build `--platform=browser` → `--platform=node` (Agents SDK needs `node:async_hooks`; Worker runs `nodejs_compat`).
 - [x] `package-lock.json` regenerated under 22.22.1 and committed with this plan; `infrastructure/terraform/.terraform.lock.hcl` committed too.
 - [x] Fix `security-model.md` Terraform-secrets contradiction (finding 5).
-- [ ] **Pre-existing format drift:** `terraform fmt -check` fails on `infrastructure/terraform/main.tf`; Prettier flags 10 files. Run `terraform fmt -recursive` + `npm run format` before enabling CI gates.
+- [x] **Pre-existing format drift:** `terraform fmt -recursive` + `npm run format` completed before enabling CI gates.
 - [ ] Enable the content repository's Actions setting: Settings → Actions → General → _Allow GitHub Actions to create and approve pull requests_ (needed for PR creation).
 - [ ] Baseline-test the _current_ proposal workflow manually (harmless proposal): draft-PR creation, stale `base_sha`, disallowed path, secret pattern, oversize rejections. This validates today's workflow before W2 changes it.
 
@@ -74,9 +74,9 @@ Contents: write.
 
 - [ ] **R1** Provision infrastructure (owner approval required before `apply`): Terraform remote state configured → `backend.hcl` from example → `terraform.tfvars` (account_id, content repository) → `cf auth whoami` → `init`/`fmt`/`validate`/`plan` for review → `apply` (D1 + migrations + Worker to workers.dev) → add the 4 Worker secrets (`GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_TOKEN_PEPPER`) directly in Cloudflare (pepper now hashes OAuth client secrets/tokens) → confirm `keep_bindings` preserves them on redeploy.
 - [ ] **R2** Operator-only enrollment CLI: create/revoke/rotate D1 agents (root, scopes) and OAuth client registrations (secret only ever stored hashed). Seed one read-only test agent. No enrollment via MCP, ever.
-- [ ] **R2b** OAuth 2.1 authorization server in the Worker (Cloudflare Agents SDK OAuth provider): authorization-server metadata, PKCE, per-client registration from R2, scopes `memory:read`/`memory:write`, short-lived tokens. Every request resolves OAuth client → D1 agent; revoked client or malformed agent/root/scopes fails closed (401/503). Retire the scaffold bearer path in `src/auth.ts`. Record as ADR-012; amend ADR-008.
-- [ ] **R3** Audit completeness: OAuth/auth failures, scope denials, policy denials (finding 4). No bodies/tokens in `audit_log`.
-- [ ] **R4** Adversarial path-policy tests (finding 6) + seed D1 protected rules for any private paths before enrolling real agents (D2). Read default stays allow-by-default; tests assert protected deny + enumeration hiding.
+- [x] **R2b** OAuth 2.1 authorization server hardened: mandatory PKCE S256, dynamic client registration disabled (403), protected-resource metadata published, ADR-012 recorded. Every request resolves OAuth client → D1 agent; revoked client or malformed agent/root/scopes fails closed (401/503). Retired the scaffold bearer path in `src/auth.ts`.
+- [ ] **R3** Audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited (finding 4). No bodies/tokens in `audit_log`.
+- [x] **R4** Adversarial path-policy tests (finding 6). Tests cover encoded separators, segment-boundary (`shared-evil/` ≠ `shared/`), `.github/**` write denial, padded/non-NFC segments, protected-descendant enumeration hiding. Reads are default-denied outside the agent root and `shared/**` (explicit-grant path via protected rules).
 - [ ] **R5** Live read-only integration test against the configured content repository with the real GitHub App (Contents: read): OAuth `whoami`, `memory_read`, `memory_list` incl. protected filtering. Prove JWT/installation-token flow (finding 7).
 - [ ] **R6** CI/deploy wiring: GitHub Actions variables `CLOUDFLARE_ACCOUNT_ID`, `GITHUB_CONTENT_REPOSITORY`, `DEPLOY_ENABLED`; secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts RW + D1 Edit), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`. Keep `DEPLOY_ENABLED=false` and workflow_dispatch-only triggers until R5 passes; re-enable push/PR triggers only when setup is complete.
 
@@ -86,7 +86,7 @@ Contents: write.
 - [ ] **W2** GitHub App permission change at this phase only: add **Actions: write** (keep Contents: read; never Contents: write / Secrets / Admin / Workflows). Update `security-model.md` + ADR-007 in the same change.
 - [ ] **W3** Expand + version the proposal workflow in the content repository: schema v2 (adds `agent_id`, `root_path` per finding 8); allow `shared/**` and the agent's own root; allow new `.md` files; `git add` paths derived from the validated scope (remove hard-coded shared paths); create **non-draft** PR and **auto-merge** it in-workflow (`gh pr merge`) only after validation + secret scan pass; content repository settings: allow auto-merge, no required reviews on the default branch (Worker is the PDP, D4). PR body records agent, base SHA, paths, run ID.
 - [ ] **W4** Secret-scan hard gate (finding 2): gitleaks (or equivalent) step in the proposal workflow before branch/PR creation; finding = failed run, no merge. Automated validator tests: stale SHA, traversal, duplicates, size caps, per-root new-file rules, scan-gate rejection.
-- [ ] **W5** Madain write tools: D1 `proposals` migration (agent/client, title, paths, base_sha, idempotency key, workflow run id/url, PR url, state incl. merged, timestamps — no bodies); `propose_memory_update` (OAuth scope `memory:write`, D3 path policy, size limits, fresh base SHA read immediately before dispatch, `workflow_dispatch` via GitHub App) and `get_proposal_status`; per-client rate limit; idempotent dispatch.
+- [~] **W5** Madain write tools: D1 `proposals` migration (`0004_proposals.sql`), `propose_memory_update` (OAuth scope `memory:write`, D3 path policy, size limits, fresh base SHA read, `workflow_dispatch` via GitHub App) and `get_proposal_status`; per-client rate limit; idempotent dispatch. **Code implemented in `src/index.ts`, `src/github.ts`, `src/path-policy.ts`, `src/types.ts`. Blocked on W2 (GitHub App Actions: write), W3 (content repository proposal workflow), W4 (secret-scan gate) — cannot be verified live until those land.**
 - [ ] **W6** Tests: fake-GitHub unit tests for dispatch/status, then one live safe proposal from the first client end to end — verify PR created **and auto-merged**, a secret-bearing proposal blocked by the scan gate, stale-SHA/oversize rejected, and cross-root writes denied by the Worker before dispatch.
 
 ## Phase 3 — connect clients (one OAuth registration each, read-only first)
@@ -104,15 +104,16 @@ Contents: write.
 
 ## What is next (immediate)
 
-1. **R1** — create/verify the Terraform remote state, `backend.hcl` + `terraform.tfvars`, `cf auth whoami`, then `terraform plan` for owner review before any `apply`.
-2. **R2 + R2b** — enrollment CLI and the Worker OAuth server (locally testable against D1 before deployment), retiring scaffold bearer auth.
-3. **R4 + R3** — adversarial path tests, seed protected rules, audit completeness.
-4. **R5** — deploy (R1 apply + Worker secrets + GitHub App Contents:read), live OAuth read test from the first client. Phase 2 (writes/auto-merge) starts only after R5.
+1. **R1** — create/verify the Terraform remote state, `backend.hcl` + `terraform.tfvars`, `cf auth whoami`, then `terraform plan` for owner review before any `apply`. (Owner approval required.)
+2. **R3** — audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited.
+3. **R5** — deploy (R1 apply + Worker secrets + GitHub App Contents:read), live OAuth read test from the first client.
+4. **W2–W4** — after R5: GitHub App Actions: write permission, content repository proposal workflow (schema v2 with `agent_id` + `root_path`), secret-scan hard gate (gitleaks). Then W5 write tools can be verified live.
 
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.
-- Madain implementation: Worker + D1 schema + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists (dispatch-only).
+- Madain implementation: Worker + D1 schema (agents, OAuth, path_rules, audit_log, proposals) + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists (dispatch-only).
+- Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha`/`dispatchWorkflow` API, `.github/**` write denial, adversarial path-policy tests. Blocked on W2/W3/W4 infrastructure before live verification.
 
 ## Not yet verified (do not assume)
 

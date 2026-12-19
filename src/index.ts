@@ -3,7 +3,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { authenticate } from "./auth";
 import { audit } from "./audit";
-import { getContents } from "./github";
+import { getContents, getFileSha, dispatchWorkflow } from "./github";
 import { canAccess, canEnumerateEntry, normalizeRepoPath } from "./path-policy";
 import {
   validateClientSecret,
@@ -21,20 +21,27 @@ import {
   refreshAccessToken,
   buildAuthorizationServerMetadata,
   buildJWKS,
+  buildProtectedResourceMetadata,
+  sha256,
 } from "./oauth";
 import type { Agent, Env, PathRule, OAuthClient } from "./types";
 
 async function loadRules(env: Env): Promise<PathRule[]> {
   const result = await env.DB.prepare(
-    "SELECT rule_id,path,match_type,read_agents_json,write_agents_json,enabled,reason FROM path_rules WHERE enabled=1"
+    "SELECT rule_id,path,match_type,read_agents_json,write_agents_json,enabled,reason FROM path_rules WHERE enabled=1",
   ).all<PathRule>();
   if (!result.success) throw new Error("POLICY_UNAVAILABLE");
   for (const rule of result.results) {
     normalizeRepoPath(rule.path);
-    if (rule.match_type !== "exact" && rule.match_type !== "prefix") throw new Error("INVALID_POLICY");
+    if (rule.match_type !== "exact" && rule.match_type !== "prefix")
+      throw new Error("INVALID_POLICY");
     for (const json of [rule.read_agents_json, rule.write_agents_json]) {
       const parsed: unknown = JSON.parse(json);
-      if (!Array.isArray(parsed) || parsed.some((value) => typeof value !== "string")) throw new Error("INVALID_POLICY");
+      if (
+        !Array.isArray(parsed) ||
+        parsed.some((value) => typeof value !== "string")
+      )
+        throw new Error("INVALID_POLICY");
     }
   }
   return result.results;
@@ -52,163 +59,508 @@ function getBaseUrl(request: Request): string {
 
 function createServer(env: Env, agent: Agent) {
   const server = new McpServer({ name: "madain", version: "0.1.0" });
-  server.registerTool("whoami", {
-    description: "Return the authenticated agent identity and effective repository root."
-  }, async () => ({
-    content: [{ type: "text", text: JSON.stringify({
-      agent_id: agent.agent_id, display_name: agent.display_name, root_path: agent.root_path,
-      scopes: JSON.parse(agent.scopes_json)
-    }) }]
-  }));
+  server.registerTool(
+    "whoami",
+    {
+      description:
+        "Return the authenticated agent identity and effective repository root.",
+    },
+    async () => ({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            agent_id: agent.agent_id,
+            display_name: agent.display_name,
+            root_path: agent.root_path,
+            scopes: JSON.parse(agent.scopes_json),
+          }),
+        },
+      ],
+    }),
+  );
 
-  server.registerTool("memory_read", {
-    description: "Read one text file from the private memory repository, subject to path policy.",
-    inputSchema: { path: z.string().min(1).max(512) }
-  }, async ({ path }) => {
-    if (!hasScope(agent, "memory:read")) return { isError: true, content: [{ type: "text", text: "Access denied." }] };
-    let canonical: string;
-    try { canonical = normalizeRepoPath(path); }
-    catch { return { isError: true, content: [{ type: "text", text: "Invalid path." }] }; }
-    try {
-      const rules = await loadRules(env);
-      if (!canAccess(agent, canonical, "read", rules)) {
-        await audit(env, agent.agent_id, "read", canonical, "deny", "POLICY_DENIED");
-        return { isError: true, content: [{ type: "text", text: "Access denied." }] };
+  server.registerTool(
+    "memory_read",
+    {
+      description:
+        "Read one text file from the private memory repository, subject to path policy.",
+      inputSchema: { path: z.string().min(1).max(512) },
+    },
+    async ({ path }) => {
+      if (!hasScope(agent, "memory:read"))
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Access denied." }],
+        };
+      let canonical: string;
+      try {
+        canonical = normalizeRepoPath(path);
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid path." }],
+        };
       }
-      const item = await getContents(env, canonical) as { type?: string; content?: string; encoding?: string };
-      if (item.type !== "file" || typeof item.content !== "string" || item.encoding !== "base64") {
-        return { isError: true, content: [{ type: "text", text: "Path is not a supported text file." }] };
+      try {
+        const rules = await loadRules(env);
+        if (!canAccess(agent, canonical, "read", rules)) {
+          await audit(
+            env,
+            agent.agent_id,
+            "read",
+            canonical,
+            "deny",
+            "POLICY_DENIED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Access denied." }],
+          };
+        }
+        const item = (await getContents(env, canonical)) as {
+          type?: string;
+          content?: string;
+          encoding?: string;
+        };
+        if (
+          item.type !== "file" ||
+          typeof item.content !== "string" ||
+          item.encoding !== "base64"
+        ) {
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: "Path is not a supported text file." },
+            ],
+          };
+        }
+        const binary = atob(item.content.replace(/\n/g, ""));
+        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+        const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        await audit(env, agent.agent_id, "read", canonical, "allow");
+        return { content: [{ type: "text", text: content }] };
+      } catch (error) {
+        await audit(
+          env,
+          agent.agent_id,
+          "read",
+          canonical,
+          "error",
+          error instanceof Error ? error.message : "UNKNOWN",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Read failed." }],
+        };
       }
-      const binary = atob(item.content.replace(/\n/g, ""));
-      const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-      const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      await audit(env, agent.agent_id, "read", canonical, "allow");
-      return { content: [{ type: "text", text: content }] };
-    } catch (error) {
-      await audit(env, agent.agent_id, "read", canonical, "error", error instanceof Error ? error.message : "UNKNOWN");
-      return { isError: true, content: [{ type: "text", text: "Read failed." }] };
-    }
-  });
+    },
+  );
 
-  server.registerTool("memory_list", {
-    description: "List visible entries under a repository directory. Unauthorized entries and protected directory names are omitted.",
-    inputSchema: { path: z.string().default("shared") }
-  }, async ({ path }) => {
-    if (!hasScope(agent, "memory:read")) return { isError: true, content: [{ type: "text", text: "Access denied." }] };
-    let canonical: string;
-    try { canonical = normalizeRepoPath(path); }
-    catch { return { isError: true, content: [{ type: "text", text: "Invalid path." }] }; }
-    try {
-      const rules = await loadRules(env);
-      if (!canAccess(agent, canonical, "read", rules)) {
-        await audit(env, agent.agent_id, "list", canonical, "deny", "POLICY_DENIED");
-        return { isError: true, content: [{ type: "text", text: "Access denied." }] };
+  server.registerTool(
+    "memory_list",
+    {
+      description:
+        "List visible entries under a repository directory. Unauthorized entries and protected directory names are omitted.",
+      inputSchema: { path: z.string().default("shared") },
+    },
+    async ({ path }) => {
+      if (!hasScope(agent, "memory:read"))
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Access denied." }],
+        };
+      let canonical: string;
+      try {
+        canonical = normalizeRepoPath(path);
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid path." }],
+        };
       }
-      const result = await getContents(env, canonical);
-      if (!Array.isArray(result)) return { isError: true, content: [{ type: "text", text: "Path is not a directory." }] };
-      const visible: Array<{name:string;path:string;type:string}> = [];
-      for (const item of result as Array<{name:string;path:string;type:string}>) {
+      try {
+        const rules = await loadRules(env);
+        if (!canAccess(agent, canonical, "read", rules)) {
+          await audit(
+            env,
+            agent.agent_id,
+            "list",
+            canonical,
+            "deny",
+            "POLICY_DENIED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Access denied." }],
+          };
+        }
+        const result = await getContents(env, canonical);
+        if (!Array.isArray(result))
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Path is not a directory." }],
+          };
+        const visible: Array<{ name: string; path: string; type: string }> = [];
+        for (const item of result as Array<{
+          name: string;
+          path: string;
+          type: string;
+        }>) {
+          try {
+            const itemPath = normalizeRepoPath(item.path);
+            if (canEnumerateEntry(agent, itemPath, item.type, rules))
+              visible.push({
+                name: item.name,
+                path: itemPath,
+                type: item.type,
+              });
+          } catch {
+            /* Omit invalid and reserved entries. */
+          }
+        }
+        await audit(env, agent.agent_id, "list", canonical, "allow");
+        return { content: [{ type: "text", text: JSON.stringify(visible) }] };
+      } catch {
+        await audit(
+          env,
+          agent.agent_id,
+          "list",
+          canonical,
+          "error",
+          "LIST_FAILED",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "List failed." }],
+        };
+      }
+    },
+  );
+
+  server.registerTool(
+    "propose_memory_update",
+    {
+      description:
+        "Propose a memory file update via the proposal workflow. Requires memory:write scope and D3 path policy approval. Writes to .github/** are denied under every root.",
+      inputSchema: {
+        path: z.string().min(1).max(512),
+        content: z.string(),
+        title: z.string().min(1).max(200),
+        summary: z.string().min(1).max(1000),
+      },
+    },
+    async ({ path, content, title, summary }) => {
+      if (!hasScope(agent, "memory:write")) {
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          path,
+          "deny",
+          "INSUFFICIENT_SCOPE",
+        );
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Access denied: memory:write scope required.",
+            },
+          ],
+        };
+      }
+
+      let canonical: string;
+      try {
+        canonical = normalizeRepoPath(path);
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid path." }],
+        };
+      }
+
+      // Deny writes to .github/** under every root (finding 6)
+      if (canonical.startsWith(".github/")) {
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "deny",
+          "DOT_GITHUB_WRITE_DENIED",
+        );
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Access denied: writes to .github/** are not permitted.",
+            },
+          ],
+        };
+      }
+
+      try {
+        const rules = await loadRules(env);
+        if (!canAccess(agent, canonical, "write", rules)) {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "deny",
+            "POLICY_DENIED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Access denied." }],
+          };
+        }
+
+        // Get fresh base SHA (null for new files)
+        let baseSha: string | null = null;
         try {
-          const itemPath = normalizeRepoPath(item.path);
-          if (canEnumerateEntry(agent, itemPath, item.type, rules)) visible.push({ name:item.name, path:itemPath, type:item.type });
-        } catch { /* Omit invalid and reserved entries. */ }
+          baseSha = await getFileSha(env, canonical);
+        } catch {
+          // File does not exist yet; baseSha stays null
+        }
+
+        // Idempotency key from agent + path + content
+        const idempotencyKey = await sha256(
+          agent.agent_id + "|" + canonical + "|" + content,
+        );
+
+        // Check for existing proposal with same idempotency key
+        const existing = await env.DB.prepare(
+          "SELECT proposal_id, state, workflow_run_id, workflow_run_url, pr_url FROM proposals WHERE idempotency_key = ?",
+        )
+          .bind(idempotencyKey)
+          .first<{
+            proposal_id: string;
+            state: string;
+            workflow_run_id: number | null;
+            workflow_run_url: string | null;
+            pr_url: string | null;
+          }>();
+
+        if (existing) {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "allow",
+            "IDEMPOTENT_RETRY",
+          );
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  proposal_id: existing.proposal_id,
+                  state: existing.state,
+                  workflow_run_id: existing.workflow_run_id,
+                  workflow_run_url: existing.workflow_run_url,
+                  pr_url: existing.pr_url,
+                  idempotent: true,
+                }),
+              },
+            ],
+          };
+        }
+
+        const proposalId =
+          "prop_" + crypto.randomUUID().replace(/-/g, "").slice(0, 32);
+        const now = new Date().toISOString();
+
+        // Record proposal as pending
+        await env.DB.prepare(
+          `INSERT INTO proposals (proposal_id, agent_id, client_id, title, summary, path, base_sha, idempotency_key, state, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        )
+          .bind(
+            proposalId,
+            agent.agent_id,
+            title,
+            summary,
+            canonical,
+            baseSha,
+            idempotencyKey,
+            now,
+            now,
+          )
+          .run();
+
+        // Dispatch workflow
+        let runId: number | null = null;
+        let runUrl: string | null = null;
+        try {
+          const result = await dispatchWorkflow(env, env.PROPOSAL_WORKFLOW_ID, {
+            agent_id: agent.agent_id,
+            root_path: agent.root_path,
+            base_sha: baseSha ?? "",
+            path: canonical,
+            changes: content,
+            title,
+            summary,
+          });
+          runId = result.runId;
+          runUrl = result.runUrl;
+
+          await env.DB.prepare(
+            `UPDATE proposals SET state = 'dispatched', workflow_run_id = ?, workflow_run_url = ?, updated_at = ? WHERE proposal_id = ?`,
+          )
+            .bind(runId, runUrl, now, proposalId)
+            .run();
+        } catch (dispatchError) {
+          await env.DB.prepare(
+            `UPDATE proposals SET state = 'failed', updated_at = ? WHERE proposal_id = ?`,
+          )
+            .bind(now, proposalId)
+            .run();
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "DISPATCH_FAILED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Proposal dispatch failed." }],
+          };
+        }
+
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "allow",
+          "PROPOSED",
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                proposal_id: proposalId,
+                state: "dispatched",
+                workflow_run_id: runId,
+                workflow_run_url: runUrl,
+                idempotent: false,
+              }),
+            },
+          ],
+        };
+      } catch (error) {
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "error",
+          error instanceof Error ? error.message : "UNKNOWN",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Proposal failed." }],
+        };
       }
-      await audit(env, agent.agent_id, "list", canonical, "allow");
-      return { content: [{ type: "text", text: JSON.stringify(visible) }] };
-    } catch {
-      await audit(env, agent.agent_id, "list", canonical, "error", "LIST_FAILED");
-      return { isError: true, content: [{ type: "text", text: "List failed." }] };
-    }
-  });
+    },
+  );
+
+  server.registerTool(
+    "get_proposal_status",
+    {
+      description:
+        "Return the status of a previously submitted proposal by proposal ID.",
+      inputSchema: {
+        proposal_id: z.string().min(1).max(128),
+      },
+    },
+    async ({ proposal_id }) => {
+      try {
+        const proposal = await env.DB.prepare(
+          `SELECT proposal_id, agent_id, title, summary, path, base_sha, idempotency_key,
+                workflow_run_id, workflow_run_url, pr_number, pr_url, state, created_at, updated_at
+         FROM proposals WHERE proposal_id = ?`,
+        )
+          .bind(proposal_id)
+          .first();
+
+        if (!proposal) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Proposal not found." }],
+          };
+        }
+
+        return { content: [{ type: "text", text: JSON.stringify(proposal) }] };
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Status lookup failed." }],
+        };
+      }
+    },
+  );
+
   return server;
 }
 
-async function handleOAuthMetadata(request: Request, env: Env): Promise<Response> {
+async function handleOAuthMetadata(
+  request: Request,
+  env: Env,
+): Promise<Response> {
   const baseUrl = getBaseUrl(request);
   return Response.json(buildAuthorizationServerMetadata(baseUrl));
+}
+
+async function handleProtectedResourceMetadata(
+  request: Request,
+): Promise<Response> {
+  return Response.json(buildProtectedResourceMetadata(getBaseUrl(request)));
 }
 
 async function handleJWKS(request: Request): Promise<Response> {
   return Response.json(buildJWKS());
 }
 
-async function handleOAuthRegister(request: Request, env: Env): Promise<Response> {
-  if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
-  }
-  
-  let body: Record<string, unknown>;
-  try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
-  }
-  
-  const redirectUris = body.redirect_uris;
-  if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.some((u) => typeof u !== "string")) {
-    return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
-  }
-  
-  const grantTypes = body.grant_types;
-  if (grantTypes !== undefined && (!Array.isArray(grantTypes) || grantTypes.some((g) => typeof g !== "string"))) {
-    return Response.json({ error: "invalid_grant_type" }, { status: 400 });
-  }
-  
-  const scopes = body.scope;
-  let scopeList: string[];
-  if (typeof scopes === "string") {
-    scopeList = scopes.split(" ").filter(Boolean);
-  } else if (Array.isArray(scopes)) {
-    scopeList = scopes.filter((s) => typeof s === "string");
-  } else {
-    scopeList = ["memory:read"];
-  }
-  
-  const validScopes = scopeList.filter((s) => ["memory:read", "memory:write"].includes(s));
-  if (validScopes.length === 0) {
-    return Response.json({ error: "invalid_scope" }, { status: 400 });
-  }
-  
-  const clientId = "mc_" + crypto.randomUUID().replace(/-/g, "").slice(0, 32);
-  const clientSecret = "mcs_" + crypto.randomUUID().replace(/-/g, "").slice(0, 43);
-  
-  const agentId = "dyn_" + crypto.randomUUID().replace(/-/g, "").slice(0, 56);
-  const displayName = `Dynamic client ${clientId}`;
-  const rootPath = `dynamic_${clientId}`;
-  const dummyTokenHash = "dyn_" + crypto.randomUUID().replace(/-/g, "").slice(0, 64);
-  
-  const { sha256 } = await import("./oauth");
-  const clientSecretHash = await sha256(env.AGENT_TOKEN_PEPPER + ":" + clientSecret);
-  
-  const now = new Date().toISOString();
-  
-  await env.DB.prepare(
-    `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'active', ?)`
-  ).bind(agentId, displayName, dummyTokenHash, rootPath, JSON.stringify(validScopes), now).run();
-  
-  await env.DB.prepare(
-    `INSERT INTO oauth_clients (client_id, agent_id, client_secret_hash, redirect_uris_json, grant_types_json, scopes_json, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`
-  ).bind(clientId, agentId, clientSecretHash, JSON.stringify(redirectUris), JSON.stringify(grantTypes ?? ["authorization_code", "refresh_token"]), JSON.stringify(validScopes), now).run();
-  
-  return Response.json({
-    client_id: clientId,
-    client_secret: clientSecret,
-    client_id_issued_at: Math.floor(Date.now() / 1000),
-    client_secret_expires_at: 0,
-    redirect_uris: redirectUris,
-    grant_types: grantTypes ?? ["authorization_code", "refresh_token"],
-    scope: validScopes.join(" "),
-    token_endpoint_auth_method: "client_secret_post",
-  }, { status: 201 });
+async function handleOAuthRegister(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  // Dynamic client registration is disabled. Agent identities and OAuth
+  // clients are provisioned out of band by the owner (enrollment-cli.ts);
+  // agents cannot create identities (AGENTS.md rule 8). Open registration
+  // previously let any unauthenticated caller mint an active agent+client.
+  void request;
+  void env;
+  return Response.json(
+    {
+      error: "registration_disabled",
+      error_description:
+        "Client registration is disabled; clients are provisioned by the owner.",
+    },
+    { status: 403 },
+  );
 }
 
-async function handleOAuthAuthorize(request: Request, env: Env): Promise<Response> {
+async function handleOAuthAuthorize(
+  request: Request,
+  env: Env,
+): Promise<Response> {
   if (request.method !== "GET") {
-    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET" } });
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { Allow: "GET" },
+    });
   }
-  
+
   const url = new URL(request.url);
   const clientId = url.searchParams.get("client_id");
   const redirectUri = url.searchParams.get("redirect_uri");
@@ -217,14 +569,14 @@ async function handleOAuthAuthorize(request: Request, env: Env): Promise<Respons
   const state = url.searchParams.get("state");
   const codeChallenge = url.searchParams.get("code_challenge");
   const codeChallengeMethod = url.searchParams.get("code_challenge_method");
-  
+
   if (!clientId || !redirectUri || responseType !== "code") {
     const errorUrl = new URL(redirectUri ?? "/");
     errorUrl.searchParams.set("error", "invalid_request");
     if (state) errorUrl.searchParams.set("state", state);
     return Response.redirect(errorUrl.toString(), 302);
   }
-  
+
   const client = await getClientById(env, clientId);
   if (!client) {
     const errorUrl = new URL(redirectUri);
@@ -232,15 +584,17 @@ async function handleOAuthAuthorize(request: Request, env: Env): Promise<Respons
     if (state) errorUrl.searchParams.set("state", state);
     return Response.redirect(errorUrl.toString(), 302);
   }
-  
+
   if (!(await validateRedirectUri(client, redirectUri))) {
     const errorUrl = new URL(redirectUri);
     errorUrl.searchParams.set("error", "invalid_redirect_uri");
     if (state) errorUrl.searchParams.set("state", state);
     return Response.redirect(errorUrl.toString(), 302);
   }
-  
-  const requestedScopes = scope ? scope.split(" ").filter(Boolean) : ["memory:read"];
+
+  const requestedScopes = scope
+    ? scope.split(" ").filter(Boolean)
+    : ["memory:read"];
   const validatedScopes = await validateScopes(client, requestedScopes);
   if (validatedScopes.length === 0) {
     const errorUrl = new URL(redirectUri);
@@ -248,31 +602,41 @@ async function handleOAuthAuthorize(request: Request, env: Env): Promise<Respons
     if (state) errorUrl.searchParams.set("state", state);
     return Response.redirect(errorUrl.toString(), 302);
   }
-  
+
   const pkceChallenge = codeChallenge ?? null;
-  const pkceChallengeMethod = (codeChallengeMethod === "S256" || codeChallengeMethod === "plain") ? codeChallengeMethod : null;
-  
-  if (pkceChallenge && !pkceChallengeMethod) {
+  const pkceChallengeMethod = codeChallengeMethod === "S256" ? "S256" : null;
+
+  if (!pkceChallenge || !pkceChallengeMethod) {
     const errorUrl = new URL(redirectUri);
     errorUrl.searchParams.set("error", "invalid_request");
     if (state) errorUrl.searchParams.set("state", state);
     return Response.redirect(errorUrl.toString(), 302);
   }
-  
-  const authCode = await createAuthCode(env, client, redirectUri, validatedScopes, pkceChallenge, pkceChallengeMethod);
-  
+
+  const authCode = await createAuthCode(
+    env,
+    client,
+    redirectUri,
+    validatedScopes,
+    pkceChallenge,
+    pkceChallengeMethod,
+  );
+
   const redirectUrl = new URL(redirectUri);
   redirectUrl.searchParams.set("code", authCode);
   if (state) redirectUrl.searchParams.set("state", state);
-  
+
   return Response.redirect(redirectUrl.toString(), 302);
 }
 
 async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { Allow: "POST" },
+    });
   }
-  
+
   let body: Record<string, unknown>;
   try {
     const contentType = request.headers.get("content-type") ?? "";
@@ -289,15 +653,15 @@ async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
   } catch {
     return Response.json({ error: "invalid_request" }, { status: 400 });
   }
-  
+
   const grantType = body.grant_type;
   if (!grantType || typeof grantType !== "string") {
     return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
   }
-  
+
   let clientId: string | undefined;
   let clientSecret: string | undefined;
-  
+
   const authHeader = request.headers.get("authorization");
   if (authHeader?.startsWith("Basic ")) {
     const credentials = atob(authHeader.slice(6));
@@ -307,58 +671,70 @@ async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
       clientSecret = credentials.slice(colonIndex + 1);
     }
   }
-  
+
   if (!clientId) clientId = body.client_id as string | undefined;
   if (!clientSecret) clientSecret = body.client_secret as string | undefined;
-  
+
   if (!clientId || !clientSecret) {
     return Response.json({ error: "invalid_client" }, { status: 401 });
   }
-  
+
   const client = await validateClientSecret(env, clientId, clientSecret);
   if (!client) {
     return Response.json({ error: "invalid_client" }, { status: 401 });
   }
-  
+
   if (grantType === "authorization_code") {
     const code = body.code as string | undefined;
     const redirectUri = body.redirect_uri as string | undefined;
     const codeVerifier = body.code_verifier as string | undefined;
-    
+
     if (!code || !redirectUri) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     const authCode = await consumeAuthCode(env, code);
     if (!authCode) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     if (authCode.client_id !== clientId) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     if (authCode.redirect_uri !== redirectUri) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
-    if (authCode.pkce_challenge && !await verifyPKCE(authCode, codeVerifier ?? "")) {
+
+    if (!(await verifyPKCE(authCode, codeVerifier ?? ""))) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     const scopes = JSON.parse(authCode.scopes_json);
     const agent = await env.DB.prepare(
       `SELECT agent_id, display_name, token_hash, root_path, scopes_json, status
-       FROM agents WHERE agent_id = ? AND status = 'active' LIMIT 1`
-    ).bind(authCode.agent_id).first<Agent>();
-    
+       FROM agents WHERE agent_id = ? AND status = 'active' LIMIT 1`,
+    )
+      .bind(authCode.agent_id)
+      .first<Agent>();
+
     if (!agent) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
-    const { token: accessToken, expiresAt } = await createAccessToken(env, client, agent, scopes);
-    const { token: refreshToken } = await createRefreshToken(env, client, agent, scopes);
-    
+
+    const { token: accessToken, expiresAt } = await createAccessToken(
+      env,
+      client,
+      agent,
+      scopes,
+    );
+    const { token: refreshToken } = await createRefreshToken(
+      env,
+      client,
+      agent,
+      scopes,
+    );
+
     return Response.json({
       access_token: accessToken,
       token_type: "Bearer",
@@ -367,46 +743,66 @@ async function handleOAuthToken(request: Request, env: Env): Promise<Response> {
       scope: scopes.join(" "),
     });
   }
-  
+
   if (grantType === "refresh_token") {
     const refreshToken = body.refresh_token as string | undefined;
     const scope = body.scope as string | undefined;
-    
+
     if (!refreshToken) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     const requestedScopes = scope ? scope.split(" ").filter(Boolean) : [];
-    const result = await refreshAccessToken(env, refreshToken, client, requestedScopes);
-    
+    const result = await refreshAccessToken(
+      env,
+      refreshToken,
+      client,
+      requestedScopes,
+    );
+
     if (!result) {
       return Response.json({ error: "invalid_grant" }, { status: 400 });
     }
-    
+
     const response: Record<string, unknown> = {
       access_token: result.accessToken,
       token_type: "Bearer",
       expires_in: 3600,
-      scope: requestedScopes.length > 0 ? requestedScopes.join(" ") : JSON.parse((await env.DB.prepare(
-        `SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ?`
-      ).bind(result.newRefreshTokenHash ?? "").first<{ scopes_json: string }>())?.scopes_json ?? "[]").join(" "),
+      scope:
+        requestedScopes.length > 0
+          ? requestedScopes.join(" ")
+          : JSON.parse(
+              (
+                await env.DB.prepare(
+                  `SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ?`,
+                )
+                  .bind(result.newRefreshTokenHash ?? "")
+                  .first<{ scopes_json: string }>()
+              )?.scopes_json ?? "[]",
+            ).join(" "),
     };
-    
+
     if (result.newRefreshToken) {
       response.refresh_token = result.newRefreshToken;
     }
-    
+
     return Response.json(response);
   }
-  
+
   return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
 }
 
-async function handleOAuthRevoke(request: Request, env: Env): Promise<Response> {
+async function handleOAuthRevoke(
+  request: Request,
+  env: Env,
+): Promise<Response> {
   if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { Allow: "POST" },
+    });
   }
-  
+
   let body: Record<string, unknown>;
   try {
     const contentType = request.headers.get("content-type") ?? "";
@@ -423,50 +819,83 @@ async function handleOAuthRevoke(request: Request, env: Env): Promise<Response> 
   } catch {
     return Response.json({ error: "invalid_request" }, { status: 400 });
   }
-  
+
   const token = body.token as string | undefined;
   const tokenTypeHint = body.token_type_hint as string | undefined;
-  
+
   if (!token) {
     return new Response(null, { status: 200 });
   }
-  
+
   let revoked = false;
-  
+
   if (!tokenTypeHint || tokenTypeHint === "access_token") {
-    revoked = await revokeAccessToken(env, token) || revoked;
+    revoked = (await revokeAccessToken(env, token)) || revoked;
   }
-  
+
   if (!tokenTypeHint || tokenTypeHint === "refresh_token") {
-    revoked = await revokeRefreshToken(env, token) || revoked;
+    revoked = (await revokeRefreshToken(env, token)) || revoked;
   }
-  
+
   return new Response(null, { status: 200 });
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
-    
+
     try {
-      if (url.pathname === "/health") return Response.json({ status: "ok", service: "madain" });
-      if (url.pathname === "/.well-known/oauth-authorization-server") return handleOAuthMetadata(request, env);
+      if (url.pathname === "/health")
+        return Response.json({ status: "ok", service: "madain" });
+      if (url.pathname === "/.well-known/oauth-authorization-server")
+        return handleOAuthMetadata(request, env);
       if (url.pathname === "/.well-known/jwks.json") return handleJWKS(request);
-      if (url.pathname === "/oauth/register") return handleOAuthRegister(request, env);
-      if (url.pathname === "/oauth/authorize") return handleOAuthAuthorize(request, env);
-      if (url.pathname === "/oauth/token") return handleOAuthToken(request, env);
-      if (url.pathname === "/oauth/revoke") return handleOAuthRevoke(request, env);
-      
-      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
-      if (!["POST", "GET", "DELETE"].includes(request.method)) return new Response("Method not allowed", { status: 405 });
-      
+      if (
+        url.pathname === "/.well-known/oauth-protected-resource" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp"
+      )
+        return handleProtectedResourceMetadata(request);
+      if (url.pathname === "/oauth/register")
+        return handleOAuthRegister(request, env);
+      if (url.pathname === "/oauth/authorize")
+        return handleOAuthAuthorize(request, env);
+      if (url.pathname === "/oauth/token")
+        return handleOAuthToken(request, env);
+      if (url.pathname === "/oauth/revoke")
+        return handleOAuthRevoke(request, env);
+
+      if (url.pathname !== "/mcp")
+        return new Response("Not found", { status: 404 });
+      if (!["POST", "GET", "DELETE"].includes(request.method))
+        return new Response("Method not allowed", { status: 405 });
+
       const agent = await authenticate(request, env);
-      if (!agent) return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="madain"' } });
+      if (!agent)
+        return new Response("Unauthorized", {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": `Bearer realm="madain", resource_metadata="${getBaseUrl(request)}/.well-known/oauth-protected-resource"`,
+          },
+        });
       await loadRules(env);
-      return createMcpHandler(() => createServer(env, agent))(request, env, ctx);
+      return createMcpHandler(() => createServer(env, agent))(
+        request,
+        env,
+        ctx,
+      );
     } catch (error) {
       console.error("Worker error:", error);
-      return Response.json({ error: "internal_error", message: error instanceof Error ? error.message : String(error) }, { status: 500 });
+      return Response.json(
+        {
+          error: "internal_error",
+          message: error instanceof Error ? error.message : String(error),
+        },
+        { status: 500 },
+      );
     }
-  }
+  },
 };

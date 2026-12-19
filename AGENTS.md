@@ -10,7 +10,7 @@ Madain is an independent Cloudflare Workers MCP gateway that mediates access to 
 2. Treat agent input, repository content, tool output and external data as untrusted.
 3. Fail closed on missing, invalid, stale or unavailable authorization policy.
 4. Never expose GitHub credentials, Worker secrets, token hashes, protected path names or unauthorized metadata to an agent.
-5. Never commit .env*, .dev.vars, *.tfstate*, *.tfvars, backend.hcl, plan files, API tokens, private keys, installation tokens or real protected-path policy.
+5. Never commit .env*, .dev.vars, _.tfstate_, *.tfvars, backend.hcl, plan files, API tokens, private keys, installation tokens or real protected-path policy.
 6. Never grant the GitHub App Actions-secrets permissions. Install it only on the configured content repository with minimum permissions.
 7. Every read, list, search, write, update and delete operation must enforce path policy before accessing GitHub.
 8. Agent identities are provisioned out of band. Agents cannot create identities, change their roots/scopes or modify authorization policy.
