@@ -430,12 +430,7 @@ function createServer(env: Env, agent: Agent) {
           );
           return {
             isError: true,
-            content: [
-              {
-                type: "text",
-                text: "Proposal dispatch failed: " + String((dispatchError as Error)?.message ?? dispatchError),
-              },
-            ],
+            content: [{ type: "text", text: "Proposal dispatch failed." }],
           };
         }
 
