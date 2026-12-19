@@ -46,7 +46,6 @@ export function canAccess(
   const root = agent.root_path.replace(/\/$/, "");
   const inOwnRoot = path === root || path.startsWith(root + "/");
   const inShared = path === "shared" || path.startsWith("shared/");
-  if (action === "write" && !(inOwnRoot || inShared)) return false;
   // Deny writes to .github/** under every root regardless of D3 (finding 6).
   if (action === "write" && path.split("/").includes(".github")) return false;
   const applicable = rules
