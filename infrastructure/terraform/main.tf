@@ -65,6 +65,11 @@ resource "cloudflare_workers_script" "madain" {
       name = "GITHUB_REPOSITORY"
       text = var.github_repository
     },
+    {
+      type = "plain_text"
+      name = "PROPOSAL_WORKFLOW_ID"
+      text = var.proposal_workflow_id
+    },
   ]
 
   observability = {
