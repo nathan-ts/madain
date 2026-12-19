@@ -40,7 +40,7 @@ Use Cloudflare Agents SDK createMcpHandler and MCP SDK v2. A fresh server is cre
 
 **Status:** Accepted
 
-A dedicated GitHub App is installed only on the configured private content repository, with minimum repository permissions. The current implementation requires Contents: Read. Agents never receive GitHub credentials. Do not grant Actions secrets access.
+A dedicated GitHub App is installed only on the configured private content repository, with minimum repository permissions. The current implementation requires Contents: Read and Actions: Write. Agents never receive GitHub credentials. Do not grant Actions secrets access.
 
 ## ADR-008 — Per-agent bearer credentials
 
