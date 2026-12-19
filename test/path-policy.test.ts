@@ -4,7 +4,7 @@ import type { Agent, PathRule } from "../src/types";
 
 const agent: Agent = {
   agent_id: "agent-a", display_name: "Agent A", token_hash: "not-a-real-token",
-  root_path: "other-connector", scopes_json: '["memory:read","memory:write"]', status: "active"
+  root_path: "agent-a", scopes_json: '["memory:read","memory:write"]', status: "active"
 };
 
 describe("normalizeRepoPath", () => {
@@ -18,11 +18,11 @@ describe("normalizeRepoPath", () => {
 });
 
 describe("canAccess", () => {
-  it("allows default reads", () => expect(canAccess(agent, "another-client/MEMORY.md", "read", [])).toBe(true));
+  it("allows default reads", () => expect(canAccess(agent, "agent-a/MEMORY.md", "read", [])).toBe(true));
   it("limits writes to the agent root and shared tree", () => {
-    expect(canAccess(agent, "other-connector/notes.md", "write", [])).toBe(true);
+    expect(canAccess(agent, "agent-a/notes.md", "write", [])).toBe(true);
     expect(canAccess(agent, "shared/notes.md", "write", [])).toBe(true);
-    expect(canAccess(agent, "another-client/notes.md", "write", [])).toBe(false);
+    expect(canAccess(agent, "agent-b/notes.md", "write", [])).toBe(false);
   });
   it("denies protected paths unless the identity is allowlisted", () => {
     const rule: PathRule = {

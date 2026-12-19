@@ -34,12 +34,13 @@ The R2 bucket must exist before Terraform can initialize its backend; Terraform 
 Copy infrastructure/terraform/backend.hcl.example to infrastructure/terraform/backend.hcl and replace ACCOUNT_ID with the Cloudflare account ID. backend.hcl is ignored by Git and contains no credentials.
 
 Set local environment variables:
+
 - AWS_ACCESS_KEY_ID — R2 S3 Access Key ID.
 - AWS_SECRET_ACCESS_KEY — R2 S3 Secret Access Key.
 - CLOUDFLARE_API_TOKEN — Cloudflare API token for Workers and D1.
 - CLOUDFLARE_ACCOUNT_ID — Cloudflare account ID for cf CLI.
 
-State key: terraform.tfstate. Locking uses an S3-compatible lock file. Terraform 1.10+ is required.
+State key: `terraform.tfstate` (or another key configured in `backend.hcl`). Locking uses an S3-compatible lock file. Terraform 1.10+ is required.
 
 ## Install dependencies and build
 
@@ -64,6 +65,7 @@ These are runtime credentials. Do not put them in GitHub Actions secrets, Terraf
 ## Non-secret Terraform configuration
 
 Copy infrastructure/terraform/terraform.tfvars.example to infrastructure/terraform/terraform.tfvars and set:
+
 - account_id — Cloudflare account ID.
 - github_repository — private content repository in owner/name format.
 
@@ -120,12 +122,14 @@ Terraform creates D1, applies outstanding migrations, uploads the Worker bundle,
 **Do this only after the first Terraform apply has created the Worker.** These secrets cannot be attached before the Worker exists. They are stored as encrypted Cloudflare Worker secret bindings and excluded from Terraform state.
 
 In the Cloudflare dashboard:
+
 1. Open Workers & Pages.
 2. Select madain.
 3. Open Settings → Variables and Secrets.
 4. Add each item as a **Secret**, not a plain-text variable.
 
 Required names:
+
 - GITHUB_APP_ID
 - GITHUB_APP_INSTALLATION_ID
 - GITHUB_APP_PRIVATE_KEY
@@ -151,10 +155,12 @@ The Worker receives these values through the same Env bindings as production. Ne
 ## GitHub Actions automatic deployment
 
 In GitHub repository Settings → Secrets and variables → Actions, create these **repository variables**:
+
 - CLOUDFLARE_ACCOUNT_ID
 - GITHUB_CONTENT_REPOSITORY
 
 Create these **repository secrets**:
+
 - CLOUDFLARE_API_TOKEN
 - R2_ACCESS_KEY_ID
 - R2_SECRET_ACCESS_KEY

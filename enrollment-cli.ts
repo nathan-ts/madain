@@ -292,8 +292,8 @@ async function cmdSeedTestAgent() {
   await cmdCreateOAuthClient(["test-agent", '["http://localhost:3000/callback"]', '["memory:read"]']);
   
   console.log("\nTest agent 'test-agent' seeded successfully.");
-  console.log("Configure Test Agent MCP with:");
-  console.log("  Server URL: https://madain.example.workers.dev/mcp");
+  console.log("Configure your MCP client with:");
+  console.log("  Server URL: <worker-url>/mcp");
   console.log("  OAuth client_id: (from output above)");
   console.log("  OAuth client_secret: (from output above)");
 }

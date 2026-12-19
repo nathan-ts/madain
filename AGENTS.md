@@ -21,3 +21,4 @@ Madain is an independent Cloudflare Workers MCP gateway that mediates access to 
 13. Never run terraform apply/destroy, production deployment, credential rotation or policy changes without explicit owner approval.
 14. Do not weaken security to make a failing integration test pass. Record unresolved gaps in docs/decisions/README.md.
 15. Public source code contains example policy only. Real agent records and protected-path rules live in D1.
+16. This public repository tracks only the generic code, design, and roadmap. A specific deployment's state, enrolled clients, account details, and remediation status are private implementation details and must not be recorded here; they belong in the deployment owner's private records.

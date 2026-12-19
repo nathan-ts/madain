@@ -20,16 +20,16 @@ The Cloudflare CLI creates or uses the d1_migrations bookkeeping table and appli
 
 These locations are mandatory. Never put secret values in source code, Terraform variables, tfvars, state, plan files, GitHub repository files, issues or logs.
 
-| Secret / credential | Required storage location | When |
-|---|---|---|
-| GitHub App private key | Cloudflare Worker secret GITHUB_APP_PRIVATE_KEY | **After first Terraform provisioning** |
-| GitHub App ID | Cloudflare Worker secret GITHUB_APP_ID | **After first Terraform provisioning** |
-| GitHub App installation ID | Cloudflare Worker secret GITHUB_APP_INSTALLATION_ID | **After first Terraform provisioning** |
-| Agent token pepper | Cloudflare Worker secret AGENT_TOKEN_PEPPER | **After first Terraform provisioning** |
-| Cloudflare API token for CI | GitHub Actions secret CLOUDFLARE_API_TOKEN | Before enabling automatic deployments |
-| R2 S3 Access Key ID | GitHub Actions secret R2_ACCESS_KEY_ID; local environment AWS_ACCESS_KEY_ID | Before first remote Terraform init |
-| R2 S3 Secret Access Key | GitHub Actions secret R2_SECRET_ACCESS_KEY; local environment AWS_SECRET_ACCESS_KEY | Before first remote Terraform init |
-| Local development values | Ignored local .dev.vars file | When running locally; never production values |
+| Secret / credential         | Required storage location                                                           | When                                          |
+| --------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------- |
+| GitHub App private key      | Cloudflare Worker secret GITHUB_APP_PRIVATE_KEY                                     | **After first Terraform provisioning**        |
+| GitHub App ID               | Cloudflare Worker secret GITHUB_APP_ID                                              | **After first Terraform provisioning**        |
+| GitHub App installation ID  | Cloudflare Worker secret GITHUB_APP_INSTALLATION_ID                                 | **After first Terraform provisioning**        |
+| Agent token pepper          | Cloudflare Worker secret AGENT_TOKEN_PEPPER                                         | **After first Terraform provisioning**        |
+| Cloudflare API token for CI | GitHub Actions secret CLOUDFLARE_API_TOKEN                                          | Before enabling automatic deployments         |
+| R2 S3 Access Key ID         | GitHub Actions secret R2_ACCESS_KEY_ID; local environment AWS_ACCESS_KEY_ID         | Before first remote Terraform init            |
+| R2 S3 Secret Access Key     | GitHub Actions secret R2_SECRET_ACCESS_KEY; local environment AWS_SECRET_ACCESS_KEY | Before first remote Terraform init            |
+| Local development values    | Ignored local .dev.vars file                                                        | When running locally; never production values |
 
 GitHub Actions variables (non-secret) hold CLOUDFLARE_ACCOUNT_ID and GITHUB_CONTENT_REPOSITORY.
 
@@ -61,7 +61,7 @@ The CLI prompts for the value if it is not supplied. Repeat for GITHUB_APP_INSTA
 
 ## R2 remote Terraform state
 
-State is stored in the private R2 bucket madain-tfstate, key terraform.tfstate. Create the bucket before terraform init; a backend cannot create itself.
+State is stored in a private R2 bucket using the key configured in `backend.hcl` (for example, `terraform.tfstate`). Create the bucket before terraform init; a backend cannot create itself.
 
 Create an R2 API token scoped only to this bucket with Object Read & Write. Store its Access Key ID and Secret Access Key in a password manager, GitHub Actions secrets and local environment. The backend uses S3-compatible lock files; Terraform 1.10+ is required.
 
@@ -70,11 +70,13 @@ Never commit backend.hcl, state files, plan files, R2 credentials or Cloudflare 
 ## GitHub Actions configuration
 
 Create repository Actions variables:
+
 - DEPLOY_ENABLED — set to true only after the first local Terraform provisioning, Worker secret configuration and GitHub Actions credentials are complete. Until then, the workflow validates but skips production apply.
 - CLOUDFLARE_ACCOUNT_ID
 - GITHUB_CONTENT_REPOSITORY (private repository in owner/name format)
 
 Create repository Actions secrets:
+
 - CLOUDFLARE_API_TOKEN — Workers Scripts Read/Write and D1 Edit.
 - R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY — bucket-scoped R2 credentials.
 
