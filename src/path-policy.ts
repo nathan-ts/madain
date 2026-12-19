@@ -49,15 +49,20 @@ export function canAccess(
   // Deny writes to .github/** under every root regardless of D3 (finding 6).
   if (action === "write" && path.split("/").includes(".github")) return false;
   const applicable = rules
-    .filter((rule) => rule.enabled === 1 && matches(rule, path))
-    .sort((a, b) => b.path.length - a.path.length);
+    .filter((rule) => rule.enabled === 1 && matches(rule, path));
   if (applicable.length > 0) {
-    const allowed = parseAgents(
-      action === "read"
-        ? applicable[0].read_agents_json
-        : applicable[0].write_agents_json,
-    );
-    return allowed.includes(agent.agent_id);
+    // Most-specific matching rule takes precedence (longest path wins).
+    // Ties at the same specificity: if any tied rule grants the action,
+    // the agent is allowed (OR semantics for equal specificity).
+    const maxLen = Math.max(...applicable.map((r) => r.path.length));
+    const mostSpecific = applicable.filter((r) => r.path.length === maxLen);
+    const allowed = mostSpecific.some((rule) => {
+      const list = parseAgents(
+        action === "read" ? rule.read_agents_json : rule.write_agents_json,
+      );
+      return list.includes(agent.agent_id);
+    });
+    return allowed;
   }
   // Default-deny: without an explicit allowlist rule, an agent may only
   // reach its own root and shared/. Other agents' roots are never readable
