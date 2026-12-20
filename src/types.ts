@@ -5,6 +5,7 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY: string;
   GITHUB_APP_INSTALLATION_ID: string;
   AGENT_TOKEN_PEPPER: string;
+  ONBOARD_ADMIN_TOKEN?: string;
 }
 export interface Agent {
   agent_id: string;
@@ -61,4 +62,18 @@ export interface OAuthRefreshToken {
   expires_at: string;
   revoked_at: string | null;
   replaced_by_hash: string | null;
+}
+
+export interface PendingRegistration {
+  pending_id: string;
+  agent_id: string;
+  display_name: string;
+  root_path: string;
+  scopes_json: string;
+  redirect_uris_json: string;
+  status: "pending" | "approved" | "rejected" | "materialized";
+  materialized: number;
+  created_at: string;
+  updated_at: string;
+  approved_by: string | null;
 }

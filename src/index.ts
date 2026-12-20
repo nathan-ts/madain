@@ -24,7 +24,7 @@ import {
   buildProtectedResourceMetadata,
   sha256,
 } from "./oauth";
-import type { Agent, Env, PathRule, OAuthClient } from "./types";
+import type { Agent, Env, PathRule, OAuthClient, PendingRegistration } from "./types";
 
 async function loadRules(env: Env): Promise<PathRule[]> {
   const result = await env.DB.prepare(
@@ -889,6 +889,463 @@ async function handleOAuthRevoke(
   return new Response(null, { status: 200 });
 }
 
+function generateToken(prefix: string): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return (
+    prefix +
+    btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=/g, "")
+  );
+}
+
+function nowISO(): string {
+  return new Date().toISOString();
+}
+
+function validateAgentId(agentId: string): boolean {
+  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(agentId);
+}
+
+function validateRootPath(rootPath: string): boolean {
+  try {
+    normalizeRepoPath(rootPath);
+    return !rootPath.includes("/") && rootPath !== "shared";
+  } catch {
+    return false;
+  }
+}
+
+function parseScopes(value: unknown): string[] | null {
+  if (value === undefined) return ["memory:read", "memory:write"];
+  if (typeof value !== "string") return null;
+  try {
+    const p = JSON.parse(value);
+    if (!Array.isArray(p)) return null;
+    if (p.some((s: unknown) => typeof s !== "string")) return null;
+    if (p.some((s: string) => !["memory:read", "memory:write"].includes(s)))
+      return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+function parseRedirectUris(value: unknown): string[] | null {
+  if (value === undefined) return [];
+  if (typeof value !== "string") return null;
+  try {
+    const p = JSON.parse(value);
+    if (!Array.isArray(p)) return null;
+    if (p.some((u: unknown) => typeof u !== "string")) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+async function hashSecret(pepper: string, secret: string): Promise<string> {
+  return sha256(pepper + ":" + secret);
+}
+
+async function handleOnboardRegister(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  let body: { agent_id?: unknown; display_name?: unknown; root_path?: unknown; scopes_json?: unknown; redirect_uris_json?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  const { agent_id, display_name, root_path, scopes_json, redirect_uris_json } = body;
+
+  if (typeof agent_id !== "string" || !validateAgentId(agent_id)) {
+    return Response.json(
+      { error: "invalid_agent_id", error_description: "agent_id must match ^[a-z0-9][a-z0-9_-]{0,63}$" },
+      { status: 400 },
+    );
+  }
+  if (typeof display_name !== "string" || display_name.length < 1 || display_name.length > 128) {
+    return Response.json(
+      { error: "invalid_display_name", error_description: "display_name must be 1-128 characters" },
+      { status: 400 },
+    );
+  }
+  if (typeof root_path !== "string" || !validateRootPath(root_path)) {
+    return Response.json(
+      { error: "invalid_root_path", error_description: "root_path must be a single path segment, not 'shared'" },
+      { status: 400 },
+    );
+  }
+
+  const scopes = parseScopes(scopes_json);
+  if (!scopes) {
+    return Response.json(
+      { error: "invalid_scopes", error_description: "scopes_json must be a JSON array of 'memory:read' and/or 'memory:write'" },
+      { status: 400 },
+    );
+  }
+
+  const redirectUris = parseRedirectUris(redirect_uris_json);
+  if (!redirectUris) {
+    return Response.json(
+      { error: "invalid_redirect_uris", error_description: "redirect_uris_json must be a JSON array of strings" },
+      { status: 400 },
+    );
+  }
+
+  // Reject if agent already exists (active or revoked)
+  const existing = await env.DB.prepare(
+    "SELECT agent_id FROM agents WHERE agent_id = ?",
+  ).bind(agent_id).first();
+  if (existing) {
+    return Response.json(
+      { error: "agent_exists", error_description: `Agent ${agent_id} already exists` },
+      { status: 409 },
+    );
+  }
+
+  // Reject if pending registration already exists for this agent_id
+  const pending = await env.DB.prepare(
+    "SELECT pending_id FROM pending_registrations WHERE agent_id = ? AND status IN ('pending','approved')",
+  ).bind(agent_id).first();
+  if (pending) {
+    return Response.json(
+      { error: "pending_exists", error_description: `A pending registration already exists for ${agent_id}` },
+      { status: 409 },
+    );
+  }
+
+  const pendingId = generateToken("onb_");
+  const result = await env.DB.prepare(
+    `INSERT INTO pending_registrations (pending_id, agent_id, display_name, root_path, scopes_json, redirect_uris_json, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+  )
+    .bind(
+      pendingId,
+      agent_id,
+      display_name,
+      root_path,
+      JSON.stringify(scopes),
+      JSON.stringify(redirectUris),
+      nowISO(),
+      nowISO(),
+    )
+    .run();
+  if (!result.success) {
+    return Response.json({ error: "registration_failed" }, { status: 500 });
+  }
+
+  return Response.json({
+    pending_id: pendingId,
+    agent_id,
+    status: "pending",
+    message: "Registration submitted. Awaits owner approval.",
+  });
+}
+
+async function authenticateOnboard(request: Request, env: Env): Promise<boolean> {
+  if (!env.ONBOARD_ADMIN_TOKEN) return false;
+  const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(request.headers.get("authorization") ?? "");
+  if (!match) return false;
+  const provided = match[1];
+  return constantTimeEq(provided, env.ONBOARD_ADMIN_TOKEN);
+}
+
+function constantTimeEq(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let result = 0;
+  for (let i = 0; i < a.length; i++) result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return result === 0;
+}
+
+async function handleOnboardApprove(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  if (!(await authenticateOnboard(request, env))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  let body: { pending_id?: unknown; action?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  const { pending_id, action } = body;
+  if (typeof pending_id !== "string") {
+    return Response.json({ error: "invalid_pending_id" }, { status: 400 });
+  }
+  if (action !== "approve" && action !== "reject") {
+    return Response.json(
+      { error: "invalid_action", error_description: "action must be 'approve' or 'reject'" },
+      { status: 400 },
+    );
+  }
+
+  const row = await env.DB.prepare(
+    "SELECT * FROM pending_registrations WHERE pending_id = ? AND status = 'pending'",
+  ).bind(pending_id).first<PendingRegistration>();
+  if (!row) {
+    return Response.json(
+      { error: "not_found", error_description: "No pending registration found" },
+      { status: 404 },
+    );
+  }
+
+  if (action === "reject") {
+    await env.DB.prepare(
+      "UPDATE pending_registrations SET status = 'rejected', updated_at = ? WHERE pending_id = ?",
+    )
+      .bind(nowISO(), pending_id)
+      .run();
+    return Response.json({ pending_id, agent_id: row.agent_id, status: "rejected" });
+  }
+
+  // Approve: create agent, OAuth client, and path rule, then mark approved.
+  const agentId = row.agent_id;
+  const bearerToken = generateToken("mat_");
+  const tokenHash = await hashSecret(env.AGENT_TOKEN_PEPPER, bearerToken);
+  const clientId = "mc_" + generateToken("");
+  const clientSecret = generateToken("mcs_");
+  const clientSecretHash = await hashSecret(env.AGENT_TOKEN_PEPPER, clientSecret);
+
+  const now = nowISO();
+
+  // Create agent
+  await env.DB.prepare(
+    `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+  )
+    .bind(agentId, row.display_name, tokenHash, row.root_path, row.scopes_json, now)
+    .run();
+
+  // Create OAuth client
+  await env.DB.prepare(
+    `INSERT INTO oauth_clients (client_id, agent_id, client_secret_hash, redirect_uris_json, grant_types_json, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, '["authorization_code","refresh_token"]', ?, 'active', ?)`,
+  )
+    .bind(
+      clientId,
+      agentId,
+      clientSecretHash,
+      row.redirect_uris_json,
+      row.scopes_json,
+      now,
+    )
+    .run();
+
+  // Create path rule for agent's root (write access only; shared/ read+write covered by wildcard rules)
+  await env.DB.prepare(
+    `INSERT INTO path_rules (rule_id, path, match_type, read_agents_json, write_agents_json, enabled, reason)
+     VALUES (?, ?, 'prefix', '[]', ?, 1, ?)`,
+  )
+    .bind(
+      `rule_${agentId}_root_write`,
+      agentId,
+      JSON.stringify([agentId]),
+      `Allow ${agentId} to write to its root`,
+    )
+    .run();
+
+  // Mark pending registration as approved + materialized
+  await env.DB.prepare(
+    "UPDATE pending_registrations SET status = 'approved', materialized = 1, updated_at = ? WHERE pending_id = ?",
+  )
+    .bind(now, pending_id)
+    .run();
+
+  return Response.json({
+    pending_id,
+    agent_id: agentId,
+    display_name: row.display_name,
+    root_path: row.root_path,
+    scopes: JSON.parse(row.scopes_json),
+    status: "approved",
+    bearer_token: bearerToken,
+    client_id: clientId,
+    client_secret: clientSecret,
+    message: "Save credentials now — bearer_token and client_secret are shown only once.",
+  });
+}
+
+async function materializeRegistration(
+  env: Env,
+  row: PendingRegistration,
+): Promise<Response> {
+  const agentId = row.agent_id;
+  const bearerToken = generateToken("mat_");
+  const tokenHash = await hashSecret(env.AGENT_TOKEN_PEPPER, bearerToken);
+  const clientId = "mc_" + generateToken("");
+  const clientSecret = generateToken("mcs_");
+  const clientSecretHash = await hashSecret(env.AGENT_TOKEN_PEPPER, clientSecret);
+
+  const now = nowISO();
+
+  // Create agent
+  await env.DB.prepare(
+    `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+  )
+    .bind(agentId, row.display_name, tokenHash, row.root_path, row.scopes_json, now)
+    .run();
+
+  // Create OAuth client
+  await env.DB.prepare(
+    `INSERT INTO oauth_clients (client_id, agent_id, client_secret_hash, redirect_uris_json, grant_types_json, scopes_json, status, created_at)
+     VALUES (?, ?, ?, ?, '["authorization_code","refresh_token"]', ?, 'active', ?)`,
+  )
+    .bind(
+      clientId,
+      agentId,
+      clientSecretHash,
+      row.redirect_uris_json,
+      row.scopes_json,
+      now,
+    )
+    .run();
+
+  // Create path rule for agent's root (write access only; shared/ read+write covered by wildcard rules)
+  await env.DB.prepare(
+    `INSERT INTO path_rules (rule_id, path, match_type, read_agents_json, write_agents_json, enabled, reason)
+     VALUES (?, ?, 'prefix', '[]', ?, 1, ?)`,
+  )
+    .bind(
+      `rule_${agentId}_root_write`,
+      agentId,
+      JSON.stringify([agentId]),
+      `Allow ${agentId} to write to its root`,
+    )
+    .run();
+
+  // Mark pending registration as approved + materialized
+  await env.DB.prepare(
+    "UPDATE pending_registrations SET status = 'approved', materialized = 1, updated_at = ? WHERE pending_id = ?",
+  )
+    .bind(now, row.pending_id)
+    .run();
+
+  return Response.json({
+    pending_id: row.pending_id,
+    agent_id: agentId,
+    display_name: row.display_name,
+    root_path: row.root_path,
+    scopes: JSON.parse(row.scopes_json),
+    status: "approved",
+    bearer_token: bearerToken,
+    client_id: clientId,
+    client_secret: clientSecret,
+    message: "Save credentials now — bearer_token and client_secret are shown only once.",
+  });
+}
+
+async function handleOnboardStatus(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  let body: { pending_id?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  const { pending_id } = body;
+  if (typeof pending_id !== "string") {
+    return Response.json({ error: "invalid_pending_id" }, { status: 400 });
+  }
+
+  const row = await env.DB.prepare(
+    "SELECT * FROM pending_registrations WHERE pending_id = ?",
+  ).bind(pending_id).first<PendingRegistration>();
+  if (!row) {
+    return Response.json(
+      { error: "not_found", error_description: "No registration found" },
+      { status: 404 },
+    );
+  }
+
+  // If already materialized, return cached outcome (no credentials — shown once)
+  if (row.materialized === 1) {
+    return Response.json({
+      pending_id: row.pending_id,
+      agent_id: row.agent_id,
+      status: row.status,
+      message: "Already materialized. Credentials were shown at approval time.",
+    });
+  }
+
+  // If manually approved via D1 console (status='approved'), materialize now.
+  if (row.status === "approved") {
+    return materializeRegistration(env, row);
+  }
+
+  // Pending or rejected — return current status.
+  return Response.json({
+    pending_id: row.pending_id,
+    agent_id: row.agent_id,
+    status: row.status,
+    message: row.status === "pending" ? "Awaiting owner approval." : "Registration was rejected.",
+  });
+}
+
+async function handleOnboardPending(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("Method not allowed", { status: 405 });
+  }
+
+  // Optional admin token; without it, list is status-only (no secrets)
+  let isAdmin = false;
+  if (env.ONBOARD_ADMIN_TOKEN) {
+    const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(request.headers.get("authorization") ?? "");
+    if (match && constantTimeEq(match[1], env.ONBOARD_ADMIN_TOKEN)) isAdmin = true;
+  }
+
+  const result = await env.DB.prepare(
+    "SELECT pending_id, agent_id, display_name, root_path, scopes_json, redirect_uris_json, status, materialized, created_at, updated_at FROM pending_registrations ORDER BY created_at DESC",
+  ).all<PendingRegistration & { materialized: number }>();
+  if (!result.success) {
+    return Response.json({ error: "query_failed" }, { status: 500 });
+  }
+
+  return Response.json({
+    pending: result.results.map((r) => ({
+      pending_id: r.pending_id,
+      agent_id: r.agent_id,
+      display_name: r.display_name,
+      root_path: r.root_path,
+      scopes: JSON.parse(r.scopes_json),
+      redirect_uris: JSON.parse(r.redirect_uris_json),
+      status: r.status,
+      materialized: r.materialized === 1,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    })),
+    admin: isAdmin,
+  });
+}
+
 export default {
   async fetch(
     request: Request,
@@ -916,6 +1373,14 @@ export default {
         return handleOAuthToken(request, env);
       if (url.pathname === "/oauth/revoke")
         return handleOAuthRevoke(request, env);
+      if (url.pathname === "/onboard")
+        return handleOnboardRegister(request, env);
+      if (url.pathname === "/onboard/approve")
+        return handleOnboardApprove(request, env);
+      if (url.pathname === "/onboard/status")
+        return handleOnboardStatus(request, env);
+      if (url.pathname === "/onboard/pending")
+        return handleOnboardPending(request, env);
 
       if (url.pathname !== "/mcp")
         return new Response("Not found", { status: 404 });
