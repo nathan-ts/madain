@@ -1,10 +1,7 @@
--- Path rules for test agents
--- Allow test-agent to read from its root and shared/**
+-- Default path rules using wildcard (*) for all agents.
+-- No specific agent identities are exposed here; real per-agent rules are
+-- provisioned out of band into D1 (see AGENTS.md).
 INSERT INTO path_rules (rule_id, path, match_type, read_agents_json, write_agents_json, enabled, reason)
 VALUES
-  ('rule_test_agent_root', 'test-agent', 'prefix', '["test-agent"]', '[]', 1, 'Allow test-agent to read from its root'),
-  ('rule_shared_read', 'shared', 'prefix', '["test-agent"]', '[]', 1, 'Allow test-agent to read from shared/');
-
--- Allow dynamic agents to read/write from their own roots
--- Note: Dynamic agents have roots like 'dynamic_mc_<client_id>'
--- This is handled by the path policy code which checks agent root ownership
+  ('rule_shared_read', 'shared', 'prefix', '["*"]', '[]', 1, 'Allow all agents to read from shared/'),
+  ('rule_shared_write', 'shared', 'prefix', '[]', '["*"]', 1, 'Allow all agents to write to shared/');

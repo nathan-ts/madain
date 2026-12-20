@@ -484,4 +484,68 @@ describe("canAccess", () => {
       expect(canAccess(agent, "shared/notes.md", "write", [rule])).toBe(true);
     });
   });
+
+  describe("wildcard * allow/deny", () => {
+    it("allow list with * grants read to any agent", () => {
+      const rule: PathRule = {
+        rule_id: "r15",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: '["*"]',
+        read_deny_agents_json: "[]",
+        write_agents_json: "[]",
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "wildcard-read",
+      };
+      const other: Agent = { ...agent, agent_id: "agent-z" };
+      expect(canAccess(other, "shared/notes.md", "read", [rule])).toBe(true);
+    });
+
+    it("allow list with * grants write to any agent", () => {
+      const rule: PathRule = {
+        rule_id: "r16",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: "[]",
+        read_deny_agents_json: "[]",
+        write_agents_json: '["*"]',
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "wildcard-write",
+      };
+      const other: Agent = { ...agent, agent_id: "agent-z" };
+      expect(canAccess(other, "shared/notes.md", "write", [rule])).toBe(true);
+    });
+
+    it("deny list with * denies read to any agent", () => {
+      const rule: PathRule = {
+        rule_id: "r17",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: '["*"]',
+        read_deny_agents_json: '["*"]',
+        write_agents_json: "[]",
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "wildcard-deny-read",
+      };
+      expect(canAccess(agent, "shared/notes.md", "read", [rule])).toBe(false);
+    });
+
+    it("deny list with * denies write to any agent", () => {
+      const rule: PathRule = {
+        rule_id: "r18",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: "[]",
+        read_deny_agents_json: "[]",
+        write_agents_json: '["*"]',
+        write_deny_agents_json: '["*"]',
+        enabled: 1,
+        reason: "wildcard-deny-write",
+      };
+      expect(canAccess(agent, "shared/notes.md", "write", [rule])).toBe(false);
+    });
+  });
 });

@@ -37,6 +37,10 @@ function parseAgents(json: string): string[] {
   return parsed;
 }
 
+function agentInList(agentId: string, list: string[]): boolean {
+  return list.includes("*") || list.includes(agentId);
+}
+
 export function canAccess(
   agent: Agent,
   path: string,
@@ -60,13 +64,13 @@ export function canAccess(
     const denyList = parseAgents(
       action === "read" ? rule.read_deny_agents_json : rule.write_deny_agents_json,
     );
-    if (denyList.includes(agent.agent_id)) return false;
+    if (agentInList(agent.agent_id, denyList)) return false;
 
     // Explicit allow list.
     const allowList = parseAgents(
       action === "read" ? rule.read_agents_json : rule.write_agents_json,
     );
-    if (allowList.includes(agent.agent_id)) return true;
+    if (agentInList(agent.agent_id, allowList)) return true;
 
     // Agent not in allow or deny list of the most-specific rule → deny.
     return false;
@@ -95,7 +99,7 @@ export function canEnumerateEntry(
         : rule.path === path || rule.path.startsWith(path + "/");
     if (!matchesPath) return false;
     const allowList = parseAgents(rule.read_agents_json);
-    return allowList.includes(agent.agent_id);
+    return agentInList(agent.agent_id, allowList);
   });
   if (readable) return true;
   return canAccess(agent, path, "read", rules);
