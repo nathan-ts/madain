@@ -72,9 +72,10 @@ export async function githubRequest(
   init: RequestInit = {},
 ): Promise<Response> {
   const repo = env.GITHUB_REPOSITORY;
+  const repoPrefix = "/repos/" + repo;
   if (
     !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ||
-    !path.startsWith("/repos/" + repo + "/")
+    (path !== repoPrefix && !path.startsWith(repoPrefix + "/"))
   ) {
     throw new Error("GITHUB_PATH_NOT_ALLOWED");
   }
