@@ -1,15 +1,15 @@
 # Get started
 
-This guide sets up accounts, credentials, remote Terraform state, initial infrastructure and deployment automation. The current code is an **incomplete scaffold**, not production-ready.
+This guide sets up accounts, credentials, local Terraform state, initial infrastructure and deployment. The current code is an **incomplete scaffold**, not production-ready.
 
 ## Required accounts and tools
 
 ### Accounts
 
-1. **Cloudflare account — required.** If needed, sign up at https://dash.cloudflare.com/sign-up, verify the email, and create/select the account that will host Madain. Workers, D1 and R2 are products inside this account; no separate signup is required for each.
-2. **GitHub account — required.** You need access to this public repository and permission to install a GitHub App on the private content repository. GitHub Actions is included with GitHub; no separate CI signup is required.
+1. **Cloudflare account — required.** If needed, sign up at https://dash.cloudflare.com/sign-up, verify the email, and create/select the account that will host Madain. Workers and D1 are products inside this account; no separate signup is required for each.
+2. **GitHub account — required.** You need access to this public repository and permission to install a GitHub App on the private content repository.
 
-No HCP Terraform account is required. Terraform state uses Cloudflare R2.
+No HCP Terraform account is required. Terraform state uses the local backend; state files are not committed to GitHub.
 
 ### Local software
 
@@ -22,25 +22,12 @@ No HCP Terraform account is required. Terraform state uses Cloudflare R2.
 
 1. Sign in at https://dash.cloudflare.com/.
 2. Select the account for Madain and copy its Account ID from the account overview.
-3. Open R2 Object Storage and enable it if prompted.
-4. Create a private R2 bucket named madain-tfstate. It stores Terraform state, not application documents.
-5. Under Account Home → R2 → Manage R2 API tokens, create a token with **Object Read & Write** permission scoped only to madain-tfstate. Save its Access Key ID and Secret Access Key in a password manager.
-6. Create a separate Cloudflare API token for CI/Terraform with Workers Scripts Read and Write plus D1 Edit permissions on this account. Do not use the global API key.
-
-The R2 bucket must exist before Terraform can initialize its backend; Terraform cannot create the bucket that stores its own state.
-
-## R2 backend setup
-
-Copy infrastructure/terraform/backend.hcl.example to infrastructure/terraform/backend.hcl and replace ACCOUNT_ID with the Cloudflare account ID. backend.hcl is ignored by Git and contains no credentials.
+3. Create a separate Cloudflare API token for CI/Terraform with Workers Scripts Read and Write plus D1 Edit permissions on this account. Do not use the global API key.
 
 Set local environment variables:
 
-- AWS_ACCESS_KEY_ID — R2 S3 Access Key ID.
-- AWS_SECRET_ACCESS_KEY — R2 S3 Secret Access Key.
 - CLOUDFLARE_API_TOKEN — Cloudflare API token for Workers and D1.
 - CLOUDFLARE_ACCOUNT_ID — Cloudflare account ID for cf CLI.
-
-State key: `terraform.tfstate` (or another key configured in `backend.hcl`). Locking uses an S3-compatible lock file. Terraform 1.10+ is required.
 
 ## Install dependencies and build
 
@@ -55,7 +42,7 @@ esbuild compiles the Worker to build/index.js; it does not deploy anything.
 
 1. Open https://github.com/settings/apps and select New GitHub App.
 2. Give it a project-specific name and disable webhooks unless needed later.
-3. Grant only permissions required by implemented operations. Current tools need Contents: Read; add write permission only after write operations are implemented and reviewed. Do not grant Actions, Secrets, Administration, Workflows or organization permissions.
+3. Grant only permissions required by implemented operations. Current tools need Contents: Write and Pull Requests: Write so the Worker can create branches, write files, and open pull requests directly via the GitHub REST API. Do not grant Actions secrets, Administration, Workflows or organization permissions.
 4. Install it only on the configured private content repository.
 5. Record the App ID and installation ID; generate/download its private key.
 6. Generate a separate random, high-entropy agent-token pepper of at least 32 bytes.
@@ -79,10 +66,8 @@ PowerShell:
 
     $env:CLOUDFLARE_API_TOKEN = Read-Host "Cloudflare API token"
     $env:CLOUDFLARE_ACCOUNT_ID = Read-Host "Cloudflare account ID"
-    $env:AWS_ACCESS_KEY_ID = Read-Host "R2 Access Key ID"
-    $env:AWS_SECRET_ACCESS_KEY = Read-Host "R2 Secret Access Key"
     cf auth whoami
-    terraform -chdir=infrastructure/terraform init -backend-config=backend.hcl
+    terraform -chdir=infrastructure/terraform init
     terraform -chdir=infrastructure/terraform fmt -check
     terraform -chdir=infrastructure/terraform validate
     npm install
@@ -94,11 +79,9 @@ PowerShell:
 Bash:
 
     read -rsp "Cloudflare API token: " CLOUDFLARE_API_TOKEN; export CLOUDFLARE_API_TOKEN; echo
-    read -rsp "R2 Access Key ID: " AWS_ACCESS_KEY_ID; export AWS_ACCESS_KEY_ID; echo
-    read -rsp "R2 Secret Access Key: " AWS_SECRET_ACCESS_KEY; export AWS_SECRET_ACCESS_KEY; echo
     export CLOUDFLARE_ACCOUNT_ID="YOUR_ACCOUNT_ID"
     cf auth whoami
-    terraform -chdir=infrastructure/terraform init -backend-config=backend.hcl
+    terraform -chdir=infrastructure/terraform init
     terraform -chdir=infrastructure/terraform fmt -check
     terraform -chdir=infrastructure/terraform validate
     npm install
@@ -151,23 +134,6 @@ Example keys:
     AGENT_TOKEN_PEPPER=local-only-random-value
 
 The Worker receives these values through the same Env bindings as production. Never commit .dev.vars.
-
-## GitHub Actions automatic deployment
-
-In GitHub repository Settings → Secrets and variables → Actions, create these **repository variables**:
-
-- CLOUDFLARE_ACCOUNT_ID
-- GITHUB_CONTENT_REPOSITORY
-
-Create these **repository secrets**:
-
-- CLOUDFLARE_API_TOKEN
-- R2_ACCESS_KEY_ID
-- R2_SECRET_ACCESS_KEY
-
-Use the bucket-scoped R2 credentials. The Cloudflare API token needs Workers Scripts Read/Write and D1 Edit. Do not add the GitHub App private key, App ID, installation ID or agent pepper to GitHub Actions.
-
-Create a GitHub Actions environment named production under Settings → Environments. Optionally require reviewers. Set DEPLOY_ENABLED to true only after the initial local Terraform apply, post-provisioning Cloudflare Worker secrets, and all Actions variables/secrets are in place. Before that, the workflow validates but skips production apply. Once enabled, pushes to main automatically apply Terraform after validation succeeds.
 
 ## Change and redeploy
 

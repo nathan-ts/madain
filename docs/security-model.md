@@ -33,7 +33,7 @@ The current validator is preliminary and needs adversarial testing before produc
 
 ## GitHub App scope
 
-Create a dedicated GitHub App installed only on the configured private content repository. Grant only the repository permissions required by implemented operations. Grant **Contents: Read** and **Actions: Write**. Do not grant Actions secrets, Administration, Workflows or organization permissions. Never expose arbitrary GitHub API proxy functionality.
+Create a dedicated GitHub App installed only on the configured private content repository. Grant only the repository permissions required by implemented operations. Grant **Contents: Write** and **Pull Requests: Write** so the Worker can create branches, write files, and open pull requests directly via the GitHub REST API. Do not grant Actions secrets, Administration, Workflows or organization permissions. Never expose arbitrary GitHub API proxy functionality. Workflow dispatch is not used — all writes go through the Worker's direct GitHub API calls.
 
 GitHub App credentials and the agent-token pepper are **not** passed through Terraform. They are provisioned directly as encrypted Cloudflare Worker `secret_text` bindings after the first Terraform apply (see docs/architecture.md and ADR-005); `keep_bindings = ["secret_text"]` preserves them on later uploads, so they never enter Terraform variables, state, or plan files. Installation tokens are short-lived and must never be logged or persisted.
 

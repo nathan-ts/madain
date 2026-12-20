@@ -3,7 +3,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { authenticate } from "./auth";
 import { audit } from "./audit";
-import { getContents, getFileSha, dispatchWorkflow } from "./github";
+import { getContents, getFileSha, githubRequest } from "./github";
 import { canAccess, canEnumerateEntry, normalizeRepoPath } from "./path-policy";
 import {
   validateClientSecret,
@@ -28,14 +28,19 @@ import type { Agent, Env, PathRule, OAuthClient } from "./types";
 
 async function loadRules(env: Env): Promise<PathRule[]> {
   const result = await env.DB.prepare(
-    "SELECT rule_id,path,match_type,read_agents_json,write_agents_json,enabled,reason FROM path_rules WHERE enabled=1",
+    "SELECT rule_id,path,match_type,read_agents_json,read_deny_agents_json,write_agents_json,write_deny_agents_json,enabled,reason FROM path_rules WHERE enabled=1",
   ).all<PathRule>();
   if (!result.success) throw new Error("POLICY_UNAVAILABLE");
   for (const rule of result.results) {
     normalizeRepoPath(rule.path);
     if (rule.match_type !== "exact" && rule.match_type !== "prefix")
       throw new Error("INVALID_POLICY");
-    for (const json of [rule.read_agents_json, rule.write_agents_json]) {
+    for (const json of [
+      rule.read_agents_json,
+      rule.read_deny_agents_json,
+      rule.write_agents_json,
+      rule.write_deny_agents_json,
+    ]) {
       const parsed: unknown = JSON.parse(json);
       if (
         !Array.isArray(parsed) ||
@@ -334,14 +339,13 @@ function createServer(env: Env, agent: Agent) {
 
         // Check for existing proposal with same idempotency key
         const existing = await env.DB.prepare(
-          "SELECT proposal_id, state, workflow_run_id, workflow_run_url, pr_url FROM proposals WHERE idempotency_key = ?",
+          "SELECT proposal_id, state, pr_number, pr_url FROM proposals WHERE idempotency_key = ?",
         )
           .bind(idempotencyKey)
           .first<{
             proposal_id: string;
             state: string;
-            workflow_run_id: number | null;
-            workflow_run_url: string | null;
+            pr_number: number | null;
             pr_url: string | null;
           }>();
 
@@ -361,8 +365,7 @@ function createServer(env: Env, agent: Agent) {
                 text: JSON.stringify({
                   proposal_id: existing.proposal_id,
                   state: existing.state,
-                  workflow_run_id: existing.workflow_run_id,
-                  workflow_run_url: existing.workflow_run_url,
+                  pr_number: existing.pr_number,
                   pr_url: existing.pr_url,
                   idempotent: true,
                 }),
@@ -393,81 +396,127 @@ function createServer(env: Env, agent: Agent) {
           )
           .run();
 
-        // Dispatch workflow
-        let runId: number | null = null;
-        let runUrl: string | null = null;
-        try {
-          const result = await dispatchWorkflow(env, env.PROPOSAL_WORKFLOW_ID, {
-            agent_id: agent.agent_id,
-            root_path: agent.root_path,
-            base_sha: baseSha ?? "",
-            path: canonical,
-            changes: content,
-            title,
-            summary,
-          });
-          runId = result.runId;
-          runUrl = result.runUrl;
-
-          await env.DB.prepare(
-            `UPDATE proposals SET state = 'dispatched', workflow_run_id = ?, workflow_run_url = ?, updated_at = ? WHERE proposal_id = ?`,
-          )
-            .bind(runId, runUrl, now, proposalId)
-            .run();
-        } catch (dispatchError) {
-          await env.DB.prepare(
-            `UPDATE proposals SET state = 'failed', updated_at = ? WHERE proposal_id = ?`,
-          )
-            .bind(now, proposalId)
-            .run();
-          await audit(
-            env,
-            agent.agent_id,
-            "write",
-            canonical,
-            "error",
-            "DISPATCH_FAILED",
-          );
+        // Create branch via GitHub API - use latest commit SHA on default branch as base
+        const repoResp = await githubRequest(env, "/repos/" + env.GITHUB_REPOSITORY);
+        const repoData = await repoResp.json() as { default_branch?: string };
+        const defaultBranch = repoData.default_branch || "main";
+        const refResp = await githubRequest(env, "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch);
+        const refData = await refResp.json() as { object?: { sha?: string } };
+        const latestCommitSha = refData.object?.sha;
+        if (!latestCommitSha) {
+          await audit(env, agent.agent_id, "write", canonical, "error", "FAILED_TO_GET_LATEST_COMMIT");
           return {
             isError: true,
-            content: [{ type: "text", text: "Proposal dispatch failed." }],
+            content: [{ type: "text", text: "Failed to get latest commit SHA." }],
           };
         }
 
-        await audit(
+        const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+        const createRefBody = JSON.stringify({
+          ref: "refs/heads/" + newBranch,
+          sha: latestCommitSha,
+        });
+        const createRefResponse = await githubRequest(
           env,
-          agent.agent_id,
-          "write",
-          canonical,
-          "allow",
-          "PROPOSED",
+          "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
+          { method: "POST", body: createRefBody },
         );
+        if (!createRefResponse.ok) {
+          const errorText = await createRefResponse.text();
+          await audit(env, agent.agent_id, "write", canonical, "error", "CREATE_BRANCH_FAILED");
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to create branch." }],
+          };
+        }
+
+        // Write file via GitHub API
+        const contentB64 = btoa(unescape(encodeURIComponent(content)));
+        const putBody: Record<string, unknown> = {
+          message: "Propose: " + title,
+          content: contentB64,
+          branch: newBranch,
+        };
+        const fileResponse = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/contents/" + canonical.split("/").map(encodeURIComponent).join("/"),
+          { method: "GET" },
+        );
+        let currentFileSha: string | null = null;
+        if (fileResponse.ok) {
+          const fileData = await fileResponse.json() as { sha?: string };
+          currentFileSha = fileData.sha ?? null;
+        }
+        if (currentFileSha) {
+          putBody["sha"] = currentFileSha;
+        }
+        const putResponse = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/contents/" + canonical.split("/").map(encodeURIComponent).join("/"),
+          { method: "PUT", body: JSON.stringify(putBody) },
+        );
+        if (!putResponse.ok) {
+          const errorText = await putResponse.text();
+          await audit(env, agent.agent_id, "write", canonical, "error", "WRITE_FILE_FAILED");
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to write file." }],
+          };
+        }
+
+        // Create PR via GitHub API
+        const prBody = JSON.stringify({
+          title: title,
+          head: newBranch,
+          base: defaultBranch,
+          body: summary + "\n\n---\n**Agent:** " + agent.agent_id + "\n**Root:** " + agent.root_path + "\n**Path:** " + canonical + "\n**Base SHA:** " + baseSha,
+        });
+        const prResponse = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
+          { method: "POST", body: prBody },
+        );
+        if (!prResponse.ok) {
+          const errorText = await prResponse.text();
+          await audit(env, agent.agent_id, "write", canonical, "error", "CREATE_PR_FAILED");
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to create pull request." }],
+          };
+        }
+        const prData = await prResponse.json() as { number?: number; html_url?: string };
+        const prNumber = prData.number ?? 0;
+        const prUrl = prData.html_url ?? null;
+
+        await env.DB.prepare(
+          `UPDATE proposals SET state = 'dispatched', pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
+        )
+          .bind(prNumber, prUrl, now, proposalId)
+          .run();
+
+        await audit(env, agent.agent_id, "write", canonical, "allow", "PROPOSED");
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                proposal_id: proposalId,
-                state: "dispatched",
-                workflow_run_id: runId,
-                workflow_run_url: runUrl,
-                idempotent: false,
-              }),
-            },
-          ],
+          content: [{ type: "text", text: JSON.stringify({
+            proposal_id: proposalId,
+            state: "dispatched",
+            pr_number: prNumber,
+            pr_url: prUrl,
+            idempotent: false,
+          }) }],
         };
       } catch (error) {
+        const errMsg = error instanceof Error ? error.message : "UNKNOWN";
         await audit(
           env,
           agent.agent_id,
           "write",
           canonical,
           "error",
-          error instanceof Error ? error.message : "UNKNOWN",
+          errMsg,
         );
         return {
           isError: true,
-          content: [{ type: "text", text: "Proposal failed." }],
+          content: [{ type: "text", text: "Proposal failed: " + errMsg }],
         };
       }
     },
@@ -486,7 +535,7 @@ function createServer(env: Env, agent: Agent) {
       try {
         const proposal = await env.DB.prepare(
           `SELECT proposal_id, agent_id, title, summary, path, base_sha, idempotency_key,
-                workflow_run_id, workflow_run_url, pr_number, pr_url, state, created_at, updated_at
+                pr_number, pr_url, state, created_at, updated_at
          FROM proposals WHERE proposal_id = ?`,
         )
           .bind(proposal_id)

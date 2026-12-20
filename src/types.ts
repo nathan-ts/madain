@@ -5,7 +5,6 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY: string;
   GITHUB_APP_INSTALLATION_ID: string;
   AGENT_TOKEN_PEPPER: string;
-  PROPOSAL_WORKFLOW_ID: string;
 }
 export interface Agent {
   agent_id: string;
@@ -20,7 +19,9 @@ export interface PathRule {
   path: string;
   match_type: "exact" | "prefix";
   read_agents_json: string;
+  read_deny_agents_json: string;
   write_agents_json: string;
+  write_deny_agents_json: string;
   enabled: number;
   reason: string;
 }

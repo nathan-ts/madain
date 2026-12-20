@@ -13,7 +13,7 @@ Madain is an independent remote MCP gateway mediating agent access to the config
 3. D1 — identity, path-rule and audit metadata only; no document bodies.
 4. GitHub App — installed only on the configured private content repository; short-lived installation tokens for Contents API calls.
 5. Terraform — source of truth for Cloudflare D1, Worker script, subdomain, bindings and deployment.
-6. R2 — private remote Terraform state backend; not application data storage.
+6. Local state — Terraform local backend; not application data storage.
 
 ## Deployment model
 
@@ -42,13 +42,13 @@ This is a narrow migration-execution exception: Terraform remains the infrastruc
 - Most-specific matching protected rule takes precedence; empty allowlist denies all.
 - Real protected-path entries and agent records live only in D1.
 
-The current code implements only identity authentication, whoami, memory_read and memory_list. Write operations and administrative enrollment are not implemented.
+The current code implements identity authentication, whoami, memory_read, memory_list, and propose_memory_update / get_proposal_status write tools. Administrative enrollment is out of band (CLI, not MCP).
 
 ## Secrets and state
 
 Application secrets are not managed by Terraform. They are added directly to Cloudflare Worker secret bindings using the dashboard or cf workers secrets update. Terraform's keep_bindings = ["secret_text"] preserves those bindings during code uploads. Terraform state therefore does not contain the GitHub App private key, installation credentials or agent-token pepper.
 
-R2 stores Terraform state and lock files. R2 access credentials are supplied only through local environment variables or GitHub Actions secrets. State remains private.
+Terraform state is stored locally using the local backend. State files are not committed to GitHub.
 
 Local development secrets belong in the ignored .dev.vars file.
 

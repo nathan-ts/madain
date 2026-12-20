@@ -11,9 +11,8 @@ locals {
 }
 
 resource "cloudflare_d1_database" "policy" {
-  account_id            = var.account_id
-  name                  = var.d1_database_name
-  primary_location_hint = "enam"
+  account_id = var.account_id
+  name       = var.d1_database_name
 
   lifecycle {
     prevent_destroy = true
@@ -64,11 +63,6 @@ resource "cloudflare_workers_script" "madain" {
       type = "plain_text"
       name = "GITHUB_REPOSITORY"
       text = var.github_repository
-    },
-    {
-      type = "plain_text"
-      name = "PROPOSAL_WORKFLOW_ID"
-      text = var.proposal_workflow_id
     },
   ]
 

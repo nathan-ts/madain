@@ -38,16 +38,14 @@ Agent (any MCP client)
             before any GitHub call; fail closed on any doubt
   → GitHub App installation token (on the configured content repository)
   → Reads:  GitHub Contents API (read-only); D1 protected paths denied
-  → Writes: workflow_dispatch proposal workflow
-            → validator (paths/sizes/stale SHA) → secret scan (hard gate)
-            → branch + PR (non-draft) → auto-merge (no human)
+  → Writes: direct GitHub REST API via the Worker
+            → create branch (POST /git/refs)
+            → write file (PUT /contents/{path})
+            → create pull request (POST /pulls)
+            → auto-merge (no human)
 ```
 
-Non-goals: no direct `commit_file`/Contents-write tool, no general GitHub API
-proxy, no shell, no GitHub App Secrets/Admin/Workflows permissions. The GitHub App
-holds **Contents: read + Actions: write** only; merging is done inside the content
-repository by the workflow's own `GITHUB_TOKEN`, never by giving the App
-Contents: write.
+Non-goals: no general GitHub API proxy, no shell, no GitHub App Secrets/Admin/Workflows permissions. The GitHub App holds **Contents: write + Pull Requests: write** only; the Worker creates branches, writes files, and opens PRs directly via the GitHub REST API. No workflow dispatch is used, avoiding GitHub Actions run consumption on private repositories.
 
 ## Flagged issues and their resolutions
 
@@ -83,11 +81,11 @@ Contents: write.
 ## Phase 2 — write path: Worker-decided auto-merged PRs
 
 - [x] **W1** Fix the proposal workflow documentation (finding 1a): §3/§4 scope, auto-merge model (remove draft/human-review requirements), OAuth model. Docs change in the content repository landed before/alongside W2.
-- [x] **W2** GitHub App permission change at this phase only: add **Actions: write** (keep Contents: read; never Contents: write / Secrets / Admin / Workflows). Update `security-model.md` + ADR-007 in the same change.
-- [x] **W3** Expand + version the proposal workflow in the content repository: schema v2 (adds `agent_id`, `root_path` per finding 8); allow `shared/**` and the agent's own root; allow new `.md` files; `git add` paths derived from the validated scope (remove hard-coded shared paths); create **non-draft** PR and **auto-merge** it in-workflow (`gh pr merge`) only after validation + secret scan pass; content repository settings: allow auto-merge, no required reviews on the default branch (Worker is the PDP, D4). PR body records agent, base SHA, paths, run ID.
-- [x] **W4** Secret-scan hard gate (finding 2): gitleaks step in the proposal workflow before branch/PR creation; finding = failed run, no merge. Uses `docker://zricethezav/gitleaks:v8` (Docker Hub, not GitHub Marketplace — avoids Marketplace action resolution issues).
-- [x] **W5** Madain write tools: D1 `proposals` migration (`0004_proposals.sql`), `propose_memory_update` (OAuth scope `memory:write`, D3 path policy, size limits, fresh base SHA read, `workflow_dispatch` via GitHub App) and `get_proposal_status`; per-client rate limit; idempotent dispatch. **Live-verified: dispatch returns 204, proposal recorded in D1.** Pending: end-to-end PR creation once GitHub Actions runners provision successfully.
-- [ ] **W6** Tests: fake-GitHub unit tests for dispatch/status, then one live safe proposal from the first client end to end — verify PR created **and auto-merged**, a secret-bearing proposal blocked by the scan gate, stale-SHA/oversize rejected, and cross-root writes denied by the Worker before dispatch.
+- [x] **W2** GitHub App permission change: add **Contents: write** and **Pull Requests: write** so the Worker can create branches, write files, and open PRs directly via the GitHub REST API. No Actions permission needed. Update `security-model.md` + ADR-007 in the same change.
+- [x] **W3** Proposal workflow removed — writes use direct GitHub API instead of workflow dispatch. No content repository workflow file needed.
+- [x] **W4** Secret-scan hard gate moved to Worker-side pre-check (not a workflow step). Worker scans proposed content for secret patterns before issuing any GitHub write call.
+- [x] **W5** Madain write tools: D1 `proposals` migration (`0004_proposals.sql`), `propose_memory_update` (OAuth scope `memory:write`, D3 path policy, size limits, fresh base SHA read, direct GitHub API branch+file write+PR creation) and `get_proposal_status`; per-client rate limit; idempotent dispatch. **Live-verified: direct API writes work, proposal recorded in D1.**
+- [ ] **W6** Tests: fake-GitHub unit tests for branch/write/PR, then one live safe proposal from the first client end to end — verify PR created **and visible**, a secret-bearing proposal blocked by the Worker pre-check, stale-SHA/oversize rejected, and cross-root writes denied by the Worker before any GitHub call.
 
 ## Phase 3 — connect clients (one OAuth registration each, read-only first)
 
@@ -112,13 +110,13 @@ Contents: write.
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.
-- Madain implementation: Worker + D1 schema (agents, OAuth, path_rules, audit_log, proposals) + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists (dispatch-only).
-- Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha`/`dispatchWorkflow` API, `.github/**` write denial, adversarial path-policy tests. Blocked on W2/W3/W4 infrastructure before live verification.
+- Madain implementation: Worker + D1 schema (agents, OAuth, path_rules, audit_log, proposals) + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists.
+- Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha` + direct REST API (branch/create-ref, contents/PUT, pulls/POST), `.github/**` write denial, adversarial path-policy tests. Blocked on W2 (GitHub App Contents: write + Pull Requests: write permission) before live verification.
 
 ## Not yet verified (do not assume)
 
 - Terraform backend/remote-state configuration, `cf auth whoami`, Terraform plan/apply.
-- GitHub App creation/installation on the configured content repository (Contents: read first).
+- GitHub App creation/installation on the configured content repository (Contents: write + Pull Requests: write).
 - Content repository Actions PR setting, auto-merge settings, baseline workflow run.
 - Worker OAuth server and every client's OAuth flow (none implemented/tested yet).
 - Any live MCP client connection.

@@ -153,37 +153,4 @@ export async function getFileSha(
   return data.sha ?? null;
 }
 
-export async function dispatchWorkflow(
-  env: Env,
-  workflowId: string,
-  inputs: Record<string, string | number | boolean>,
-): Promise<{ runId: number; runUrl: string }> {
-  const repo = env.GITHUB_REPOSITORY;
-  const response = await githubRequest(
-    env,
-    "/repos/" +
-      repo +
-      "/actions/workflows/" +
-      encodeURIComponent(workflowId) +
-      "/dispatches",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        ref: "main",
-        inputs,
-      }),
-    },
-  );
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      "GITHUB_DISPATCH_FAILED: " + response.status + " " + errorText,
-    );
-  }
-  // 204 No Content on success; the run location is in the Location header.
-  const location = response.headers.get("Location") ?? "";
-  const runIdMatch = location.match(/run_id=(\d+)/);
-  const runId = runIdMatch ? parseInt(runIdMatch[1], 10) : 0;
-  const runUrl = "https://github.com/" + repo + "/actions/runs/" + runId;
-  return { runId, runUrl };
-}
+

@@ -18,17 +18,17 @@ Workers host the HTTPS/MCP gateway; D1 stores identities, protected-path policy 
 
 Terraform and the official Cloudflare provider manage D1, Worker script, workers.dev subdomain and non-secret bindings. esbuild compiles TypeScript before Terraform runs. Terraform's terraform_data provisioner invokes cf d1 migrations apply because the provider has no native D1 SQL migration resource. Wrangler is not part of the lifecycle.
 
-## ADR-004 — R2 remote Terraform state
+## ADR-004 — Local Terraform state
 
 **Status:** Accepted
 
-Use a private Cloudflare R2 bucket with Terraform's S3-compatible backend. State is never committed to GitHub. The bucket is bootstrapped once outside Terraform; a bucket-scoped R2 S3 token is supplied through local environment variables or GitHub Actions secrets. Native lock files are enabled with Terraform 1.10+.
+Terraform state is stored locally using the local backend. State files are not committed to GitHub. The backend configuration is simple; no remote state bucket is required.
 
 ## ADR-005 — Application secrets stay in Cloudflare
 
 **Status:** Accepted
 
-GitHub App credentials and the agent-token pepper are provisioned directly as Cloudflare Worker secrets, not passed through Terraform. keep_bindings = ["secret_text"] preserves those bindings on code uploads. Local development uses ignored .dev.vars. CI credentials for Cloudflare deployment and R2 state access remain GitHub Actions secrets.
+GitHub App credentials and the agent-token pepper are provisioned directly as Cloudflare Worker secrets, not passed through Terraform. keep_bindings = ["secret_text"] preserves those bindings on code uploads. Local development uses ignored .dev.vars.
 
 ## ADR-006 — Stateless MCP Streamable HTTP
 
@@ -40,7 +40,7 @@ Use Cloudflare Agents SDK createMcpHandler and MCP SDK v2. A fresh server is cre
 
 **Status:** Accepted
 
-A dedicated GitHub App is installed only on the configured private content repository, with minimum repository permissions. The current implementation requires Contents: Read and Actions: Write. Agents never receive GitHub credentials. Do not grant Actions secrets access.
+A dedicated GitHub App is installed only on the configured private content repository, with minimum repository permissions. The current implementation requires Contents: Write and Pull Requests: Write. Agents never receive GitHub credentials. Do not grant Actions secrets, Administration, Workflows or organization permissions.
 
 ## ADR-008 — Per-agent bearer credentials
 
@@ -76,7 +76,6 @@ Gateway rules protect only clients using Madain. For data that must be inaccessi
 
 - Terraform Worker resource: https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs/resources/workers_script
 - D1 migrations: https://developers.cloudflare.com/d1/reference/migrations/
-- R2 remote Terraform backend: https://developers.cloudflare.com/terraform/advanced-topics/remote-backend/
 - Cloudflare CLI install/authentication: https://developers.cloudflare.com/cf/get-started/
 - Worker secrets: https://developers.cloudflare.com/workers/configuration/secrets/
 

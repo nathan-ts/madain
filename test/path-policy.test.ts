@@ -60,10 +60,36 @@ describe("canAccess write boundaries", () => {
   };
 
   it("allows writes under own root", () => {
-    expect(canAccess(writeAgent, "agent-w/notes.md", "write", [])).toBe(true);
+    const rule: PathRule = {
+      rule_id: "r1",
+      path: "agent-w",
+      match_type: "prefix",
+      read_agents_json: "[]",
+      read_deny_agents_json: "[]",
+      write_agents_json: '["agent-w"]',
+      write_deny_agents_json: "[]",
+      enabled: 1,
+      reason: "grant-write-root",
+    };
+    expect(canAccess(writeAgent, "agent-w/notes.md", "write", [rule])).toBe(
+      true,
+    );
   });
   it("allows writes under shared/", () => {
-    expect(canAccess(writeAgent, "shared/notes.md", "write", [])).toBe(true);
+    const rule: PathRule = {
+      rule_id: "r2",
+      path: "shared",
+      match_type: "prefix",
+      read_agents_json: "[]",
+      read_deny_agents_json: "[]",
+      write_agents_json: '["agent-w"]',
+      write_deny_agents_json: "[]",
+      enabled: 1,
+      reason: "grant-write-shared",
+    };
+    expect(canAccess(writeAgent, "shared/notes.md", "write", [rule])).toBe(
+      true,
+    );
   });
   it("denies writes under another agent's root", () => {
     expect(canAccess(writeAgent, "agent-b/notes.md", "write", [])).toBe(false);
@@ -96,7 +122,9 @@ describe("canAccess write boundaries", () => {
       path: "agent-w/secret",
       match_type: "prefix",
       read_agents_json: "[]",
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "protected",
     };
@@ -110,9 +138,11 @@ describe("canAccess write boundaries", () => {
         rule_id: "broad",
         path: "shared",
         match_type: "prefix",
-        read_agents_json: '["agent-w"]',
-        write_agents_json: '["agent-w"]',
-        enabled: 1,
+      read_agents_json: '["agent-w"]',
+      read_deny_agents_json: "[]",
+      write_agents_json: '["agent-w"]',
+      write_deny_agents_json: "[]",
+      enabled: 1,
         reason: "",
       },
       {
@@ -120,7 +150,9 @@ describe("canAccess write boundaries", () => {
         path: "shared/locked",
         match_type: "prefix",
         read_agents_json: '["agent-w"]',
+        read_deny_agents_json: "[]",
         write_agents_json: "[]",
+        write_deny_agents_json: "[]",
         enabled: 1,
         reason: "",
       },
@@ -135,7 +167,9 @@ describe("canAccess write boundaries", () => {
       path: "shared",
       match_type: "prefix",
       read_agents_json: '["agent-w"]',
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "",
     };
@@ -161,7 +195,9 @@ describe("canEnumerateEntry protected-descendant hiding", () => {
       path: "shared/private/secret.md",
       match_type: "exact",
       read_agents_json: "[]",
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "",
     };
@@ -175,7 +211,9 @@ describe("canEnumerateEntry protected-descendant hiding", () => {
       path: "shared/classified",
       match_type: "prefix",
       read_agents_json: "[]",
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "",
     };
@@ -187,7 +225,9 @@ describe("canEnumerateEntry protected-descendant hiding", () => {
       path: "shared/private/secret.md",
       match_type: "exact",
       read_agents_json: '["agent-r"]',
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "",
     };
@@ -196,17 +236,28 @@ describe("canEnumerateEntry protected-descendant hiding", () => {
     );
   });
   it("allows enumerating a file the agent can read", () => {
-    expect(canEnumerateEntry(readAgent, "agent-r/notes.md", "file", [])).toBe(
+    const rule: PathRule = {
+      rule_id: "r7",
+      path: "agent-r",
+      match_type: "prefix",
+      read_agents_json: '["agent-r"]',
+      read_deny_agents_json: "[]",
+      write_agents_json: "[]",
+      write_deny_agents_json: "[]",
+      enabled: 1,
+      reason: "grant-read-root",
+    };
+    expect(canEnumerateEntry(readAgent, "agent-r/notes.md", "file", [rule])).toBe(
       true,
     );
   });
 });
 
 describe("canAccess", () => {
-  it("default-denies reads outside the agent root and shared/", () => {
+  it("default-denies reads when no rules match", () => {
     expect(canAccess(agent, "muse/MEMORY.md", "read", [])).toBe(false);
-    expect(canAccess(agent, "agent-a/MEMORY.md", "read", [])).toBe(true);
-    expect(canAccess(agent, "shared/notes.md", "read", [])).toBe(true);
+    expect(canAccess(agent, "agent-a/MEMORY.md", "read", [])).toBe(false);
+    expect(canAccess(agent, "shared/notes.md", "read", [])).toBe(false);
     // Segment boundary: a root-prefix lookalike is not the root.
     expect(canAccess(agent, "agent-a-evil/notes.md", "read", [])).toBe(false);
   });
@@ -216,7 +267,9 @@ describe("canAccess", () => {
       path: "muse/public",
       match_type: "prefix",
       read_agents_json: '["agent-a"]',
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "grant",
     };
@@ -226,8 +279,34 @@ describe("canAccess", () => {
     );
   });
   it("limits writes to the agent root and shared tree", () => {
-    expect(canAccess(agent, "agent-a/notes.md", "write", [])).toBe(true);
-    expect(canAccess(agent, "shared/notes.md", "write", [])).toBe(true);
+    const rootRule: PathRule = {
+      rule_id: "r5",
+      path: "agent-a",
+      match_type: "prefix",
+      read_agents_json: "[]",
+      read_deny_agents_json: "[]",
+      write_agents_json: '["agent-a"]',
+      write_deny_agents_json: "[]",
+      enabled: 1,
+      reason: "grant-write-root",
+    };
+    const sharedRule: PathRule = {
+      rule_id: "r6",
+      path: "shared",
+      match_type: "prefix",
+      read_agents_json: "[]",
+      read_deny_agents_json: "[]",
+      write_agents_json: '["agent-a"]',
+      write_deny_agents_json: "[]",
+      enabled: 1,
+      reason: "grant-write-shared",
+    };
+    expect(canAccess(agent, "agent-a/notes.md", "write", [rootRule])).toBe(
+      true,
+    );
+    expect(canAccess(agent, "shared/notes.md", "write", [sharedRule])).toBe(
+      true,
+    );
     expect(canAccess(agent, "agent-b/notes.md", "write", [])).toBe(false);
   });
   it("denies protected paths unless the identity is allowlisted", () => {
@@ -236,7 +315,9 @@ describe("canAccess", () => {
       path: "shared/private",
       match_type: "prefix",
       read_agents_json: '["agent-b"]',
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "protected",
     };
@@ -251,7 +332,9 @@ describe("canAccess", () => {
         path: "shared",
         match_type: "prefix",
         read_agents_json: '["agent-a"]',
+        read_deny_agents_json: "[]",
         write_agents_json: "[]",
+        write_deny_agents_json: "[]",
         enabled: 1,
         reason: "",
       },
@@ -260,7 +343,9 @@ describe("canAccess", () => {
         path: "shared/locked",
         match_type: "prefix",
         read_agents_json: '["agent-b"]',
+        read_deny_agents_json: "[]",
         write_agents_json: "[]",
+        write_deny_agents_json: "[]",
         enabled: 1,
         reason: "",
       },
@@ -275,12 +360,128 @@ describe("canAccess", () => {
       path: "shared/private/secret.md",
       match_type: "exact",
       read_agents_json: "[]",
+      read_deny_agents_json: "[]",
       write_agents_json: "[]",
+      write_deny_agents_json: "[]",
       enabled: 1,
       reason: "",
     };
     expect(canEnumerateEntry(agent, "shared/private", "dir", [rule])).toBe(
       false,
     );
+  });
+
+  describe("IAM: deny overrules allow", () => {
+    it("deny list overrules allow list for read", () => {
+      const rule: PathRule = {
+        rule_id: "r8",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: '["agent-a"]',
+        read_deny_agents_json: '["agent-a"]',
+        write_agents_json: "[]",
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "deny-overrides-allow",
+      };
+      expect(canAccess(agent, "shared/notes.md", "read", [rule])).toBe(false);
+    });
+
+    it("deny list overrules allow list for write", () => {
+      const rule: PathRule = {
+        rule_id: "r9",
+        path: "agent-a",
+        match_type: "prefix",
+        read_agents_json: "[]",
+        read_deny_agents_json: "[]",
+        write_agents_json: '["agent-a"]',
+        write_deny_agents_json: '["agent-a"]',
+        enabled: 1,
+        reason: "deny-overrides-allow",
+      };
+      expect(canAccess(agent, "agent-a/notes.md", "write", [rule])).toBe(false);
+    });
+
+    it("agent in allow but not deny is allowed", () => {
+      const rule: PathRule = {
+        rule_id: "r10",
+        path: "muse/public",
+        match_type: "prefix",
+        read_agents_json: '["agent-a"]',
+        read_deny_agents_json: "[]",
+        write_agents_json: "[]",
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "allow-only",
+      };
+      expect(canAccess(agent, "muse/public/notes.md", "read", [rule])).toBe(
+        true,
+      );
+    });
+  });
+
+  describe("IAM: default deny when no rules match", () => {
+    it("denies reads with no rules", () => {
+      expect(canAccess(agent, "muse/MEMORY.md", "read", [])).toBe(false);
+      expect(canAccess(agent, "agent-b/notes.md", "read", [])).toBe(false);
+      expect(canAccess(agent, "agent-a/MEMORY.md", "read", [])).toBe(false);
+      expect(canAccess(agent, "shared/notes.md", "read", [])).toBe(false);
+    });
+
+    it("denies writes with no rules", () => {
+      expect(canAccess(agent, "agent-a/notes.md", "write", [])).toBe(false);
+      expect(canAccess(agent, "shared/notes.md", "write", [])).toBe(false);
+    });
+  });
+
+  describe("IAM: explicit allow grants access", () => {
+    it("allow list grants read outside root/shared", () => {
+      const rule: PathRule = {
+        rule_id: "r12",
+        path: "muse/public",
+        match_type: "prefix",
+        read_agents_json: '["agent-a"]',
+        read_deny_agents_json: "[]",
+        write_agents_json: "[]",
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "grant-read",
+      };
+      expect(canAccess(agent, "muse/public/notes.md", "read", [rule])).toBe(
+        true,
+      );
+    });
+
+    it("allow list grants write to own root", () => {
+      const rule: PathRule = {
+        rule_id: "r13",
+        path: "agent-a",
+        match_type: "prefix",
+        read_agents_json: "[]",
+        read_deny_agents_json: "[]",
+        write_agents_json: '["agent-a"]',
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "grant-write",
+      };
+      expect(canAccess(agent, "agent-a/notes.md", "write", [rule])).toBe(
+        true,
+      );
+    });
+
+    it("allow list grants write to shared", () => {
+      const rule: PathRule = {
+        rule_id: "r14",
+        path: "shared",
+        match_type: "prefix",
+        read_agents_json: "[]",
+        read_deny_agents_json: "[]",
+        write_agents_json: '["agent-a"]',
+        write_deny_agents_json: "[]",
+        enabled: 1,
+        reason: "grant-write-shared",
+      };
+      expect(canAccess(agent, "shared/notes.md", "write", [rule])).toBe(true);
+    });
   });
 });
