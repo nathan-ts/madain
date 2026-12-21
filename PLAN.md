@@ -76,7 +76,7 @@ Non-goals: no general GitHub API proxy, no shell, no GitHub App Secrets/Admin/Wo
 - [ ] **R3** Audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited (finding 4). No bodies/tokens in `audit_log`.
 - [x] **R4** Adversarial path-policy tests (finding 6). Tests cover encoded separators, segment-boundary (`shared-evil/` ≠ `shared/`), `.github/**` write denial, padded/non-NFC segments, protected-descendant enumeration hiding. Reads are default-denied outside the agent root and `shared/**` (explicit-grant path via protected rules).
 - [ ] **R5** Live read-only integration test against the configured content repository with the real GitHub App (Contents: read): OAuth `whoami`, `memory_read`, `memory_list` incl. protected filtering. Prove JWT/installation-token flow (finding 7).
-- [ ] **R6** CI/deploy wiring: GitHub Actions variables `CLOUDFLARE_ACCOUNT_ID`, `GITHUB_CONTENT_REPOSITORY`, `DEPLOY_ENABLED`; secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts RW + D1 Edit), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`. Keep `DEPLOY_ENABLED=false` and workflow_dispatch-only triggers until R5 passes; re-enable push/PR triggers only when setup is complete.
+- [ ] **R6** CI/deploy wiring: GitHub Actions variables `CLOUDFLARE_ACCOUNT_ID`, `CONTENT_REPOSITORY`, `DEPLOY_ENABLED`; secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts RW + D1 Edit), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`. Keep `DEPLOY_ENABLED=false` and workflow_dispatch-only triggers until R5 passes; re-enable push/PR triggers only when setup is complete.
 
 ## Phase 2 — write path: Worker-decided auto-merged PRs
 
