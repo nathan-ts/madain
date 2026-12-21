@@ -19,6 +19,11 @@ resource "cloudflare_d1_database" "policy" {
   }
 }
 
+# R2 bucket `madain-terraform-state` already exists (provisioned via the
+# dashboard). Terraform does not create it — it only binds the Worker to it
+# by name, so no R2 create permission is required on the API token. The
+# bucket holds Terraform state and scheduled backups.
+
 # The provider has no native D1 SQL migration resource. This provisioner
 # invokes Cloudflare's supported cf migration CLI; D1's ledger makes retries safe.
 resource "terraform_data" "d1_migrations" {
@@ -60,6 +65,21 @@ resource "cloudflare_workers_script" "madain" {
       id   = cloudflare_d1_database.policy.id
     },
     {
+      type = "r2_bucket"
+      name = "BACKUPS"
+      bucket_name = var.r2_bucket_name
+    },
+    {
+      type = "plain_text"
+      name = "BACKUP_RETENTION_GB"
+      text = var.backup_retention_gb
+    },
+    {
+      type = "plain_text"
+      name = "BACKUP_KEEP_COUNT"
+      text = var.backup_keep_count
+    },
+    {
       type = "plain_text"
       name = "GITHUB_REPOSITORY"
       text = var.github_repository
@@ -83,4 +103,20 @@ resource "cloudflare_workers_script_subdomain" "madain" {
   script_name      = cloudflare_workers_script.madain.script_name
   enabled          = true
   previews_enabled = false
+}
+
+# Scheduled Worker that deletes the oldest R2 backups once stored size exceeds
+# the retention threshold. Runs on `var.backup_cleanup_cron` (default daily at
+# midnight UTC). Class B list + Class A delete ops stay inside the Workers Free
+# tier for a daily/weekly run.
+resource "cloudflare_workers_cron_trigger" "backup_cleanup" {
+  account_id  = var.account_id
+  script_name = cloudflare_workers_script.madain.script_name
+  schedules = [
+    {
+      cron = var.backup_cleanup_cron
+    },
+  ]
+
+  depends_on = [cloudflare_workers_script.madain]
 }

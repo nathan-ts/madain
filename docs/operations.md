@@ -20,14 +20,14 @@ The Cloudflare CLI creates or uses the d1_migrations bookkeeping table and appli
 
 These locations are mandatory. Never put secret values in source code, Terraform variables, tfvars, state, plan files, GitHub repository files, issues or logs.
 
-| Secret / credential         | Required storage location                                                           | When                                          |
-| --------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------- |
-| GitHub App private key      | Cloudflare Worker secret GITHUB_APP_PRIVATE_KEY                                     | **After first Terraform provisioning**        |
-| GitHub App ID               | Cloudflare Worker secret GITHUB_APP_ID                                              | **After first Terraform provisioning**        |
-| GitHub App installation ID  | Cloudflare Worker secret GITHUB_APP_INSTALLATION_ID                                 | **After first Terraform provisioning**        |
-| Agent token pepper          | Cloudflare Worker secret AGENT_TOKEN_PEPPER                                         | **After first Terraform provisioning**        |
-| Cloudflare API token for CI | Local environment variable CLOUDFLARE_API_TOKEN                                     | Before Terraform apply                        |
-| Local development values    | Ignored local .dev.vars file                                                        | When running locally; never production values |
+| Secret / credential         | Required storage location                           | When                                          |
+| --------------------------- | --------------------------------------------------- | --------------------------------------------- |
+| GitHub App private key      | Cloudflare Worker secret GITHUB_APP_PRIVATE_KEY     | **After first Terraform provisioning**        |
+| GitHub App ID               | Cloudflare Worker secret GITHUB_APP_ID              | **After first Terraform provisioning**        |
+| GitHub App installation ID  | Cloudflare Worker secret GITHUB_APP_INSTALLATION_ID | **After first Terraform provisioning**        |
+| Agent token pepper          | Cloudflare Worker secret AGENT_TOKEN_PEPPER         | **After first Terraform provisioning**        |
+| Cloudflare API token for CI | Local environment variable CLOUDFLARE_API_TOKEN     | Before Terraform apply                        |
+| Local development values    | Ignored local .dev.vars file                        | When running locally; never production values |
 
 Terraform variables (non-secret) hold account_id and github_repository.
 
@@ -64,3 +64,56 @@ Never commit state files, plan files, R2 credentials or Cloudflare API tokens. S
 ## Recovery and teardown
 
 Back up Terraform state privately. Export D1 before schema/account changes and test restoration of identities and ACLs. Do not destroy D1 during routine redeployment; it has prevent_destroy protection.
+
+## Terraform backend on R2
+
+By default Terraform uses the local backend (`terraform.tfstate.local`, gitignored). Once the R2 bucket exists, you can move state into R2 so Terraform state itself lives in R2:
+
+1. Apply with the local backend first (chicken-and-egg): the R2 bucket `cloudflare_r2_bucket.tfstate` is created by `main.tf`, along with the Worker and D1.
+2. Create `backend.hcl` (gitignored) from `backend.hcl.example`, replacing `ACCOUNT_ID` with the Cloudflare account ID and pointing the `endpoints.s3` at `<account_id>.r2.cloudflarestorage.com`.
+3. Migrate state into R2:
+
+       terraform init -backend-config=backend.hcl -migrate-state
+
+4. Subsequent `plan`/`apply` read and write state to R2. The local `terraform.tfstate.local` can be removed after confirming the migration succeeded.
+
+Do not commit `backend.hcl`, `terraform.tfstate.local`, or any plan files (all are gitignored). Keep an encrypted private backup of state before migrating.
+
+## Billing and cost controls
+
+### Avoiding charges
+
+Terraform with the local backend costs nothing; no Terraform Cloud account is required or used. Cloudflare Workers Free carries no overage charges — exceeding the daily request cap returns errors instead of billing. Charges arise only from the Workers Paid plan ($5/month minimum, separate from the account plan) and from R2/D1 usage beyond their free tiers, which bill the payment method on file. Because R2 requires a card to enable, treat R2 as the product most likely to produce an unexpected charge.
+
+### Automated cutoff for Workers
+
+Cloudflare offers a Workers/Durable Objects **spending limit** (`usage_block` action) that blocks new Worker invocations once a dollar threshold is reached within the billing period:
+
+    cf billing spend-policies create \
+      --name 'Madain Workers cutoff' \
+      --product-id workers \
+      --enabled true \
+      --threshold-cents 100 \
+      --action usage_block \
+      --notification-email <you@example.com>
+
+Caveats:
+
+- The limit is **account-wide**: it pauses every Worker on the account, not just Madain.
+- Blocking is **not instantaneous**; usage reporting and metering have delays, so spend can slightly exceed the limit. It is not a guaranteed maximum invoice.
+- The **Workers Paid subscription fee ($5/month) is excluded** from the limit and is charged separately.
+- The limit covers Workers requests/CPU only. **R2 and D1 have no spending limit**, so R2 storage/operation overages still bill the card even when a Workers limit is active.
+- Budget alerts (informational email only; $10 default for Pay-as-you-go accounts) do not block anything.
+
+### R2 storage overage — no native auto-eviction, no archive
+
+R2 has **no lifecycle/expiration rules** (unlike S3), so you cannot automatically move objects to Infrequent Access ("archive") or expire them. R2 Infrequent Access also has **no free tier** ($0.01/GB-month storage + $0.01/GB retrieval), so moving backups to archive would cost money even at small volumes — do not use it if the goal is to stay free.
+
+R2 has no spending limit, so Cloudflare will not automatically delete objects or stop billing when the 10 GB Standard free tier is exceeded. To implement "remove the oldest backup if R2 storage is exceeded", this repo includes a scheduled Worker:
+
+- `cloudflare_r2_bucket.tfstate` — R2 bucket for Terraform state + backups (created by `main.tf`).
+- `cloudflare_workers_cron_trigger.backup_cleanup` — Cron Trigger (default daily at midnight UTC, `var.backup_cleanup_cron`) that invokes the Worker's `scheduled` handler (`src/index.ts`).
+- The Worker lists bucket objects, and when total size exceeds `var.backup_retention_GB` (default 9 GB), deletes the oldest objects while always keeping the newest `var.backup_keep_count` (default 5). Class B list + Class A delete ops stay inside the Workers Free tier for a daily/weekly run.
+- Deletion is irreversible — alert before acting, and keep the most recent backup.
+
+R2 usage beyond the free tier bills the payment method on file. Do not rely on removing the payment method to stop R2 billing: once R2 is enabled, the card cannot simply be removed; deleting buckets plus cancelling the R2 subscription is the only way to stop all R2 billing.

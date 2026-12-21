@@ -148,3 +148,30 @@ After adding a numbered SQL file under migrations/, use the same plan/apply sequ
 ## Current limitations
 
 The current Worker only scaffolds identity authentication, whoami, file read and directory listing. Write/update/delete/search, token enrollment/rotation, protected-path administration, full adversarial tests and live GitHub integration tests remain incomplete. Do not connect production agents or sensitive memory until those controls are implemented and reviewed.
+
+## Cloudflare free tier and billing guardrails (as of 2026-12-20)
+
+Madain targets the Cloudflare Workers Free plan. Current published limits:
+
+| Product | Metric                  | Free allowance                                                           | Beyond the free tier                                                       |
+| ------- | ----------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| Workers | Requests                | 100,000 per day (UTC midnight), shared across all Workers in the account | Error 1027 (or route bypassed on fail open); **no overage charge on Free** |
+| Workers | CPU time                | 10 ms per invocation                                                     | Error 1102; execution terminated                                           |
+| Workers | Scripts / Cron Triggers | 100 scripts, 5 Cron Triggers per account                                 | Cannot create more                                                         |
+| D1      | Databases               | 10 per account                                                           | Cannot create more                                                         |
+| D1      | Rows read               | 5,000,000 per day                                                        | Queries fail until midnight UTC; email alert sent                          |
+| D1      | Rows written            | 100,000 per day                                                          | Queries fail until midnight UTC; email alert sent                          |
+| D1      | Storage                 | 5 GB total per account (500 MB max per database)                         | Inserts/ALTER/CREATE INDEX blocked until data removed                      |
+| R2      | Storage                 | 10 GB-month (Standard only)                                              | Charged at $0.015/GB-month thereafter to the card on file                  |
+| R2      | Class A operations      | 1,000,000 per month                                                      | $4.50 per million thereafter                                               |
+| R2      | Class B operations      | 10,000,000 per month                                                     | $0.36 per million thereafter                                               |
+| R2      | Egress                  | Free, unlimited                                                          | —                                                                          |
+
+Important billing facts:
+
+- Workers Free has **no overage charges**: past the daily cap the Worker stops serving (or is bypassed). You cannot be billed for Workers requests on Free.
+- Charges can still occur: the Workers Paid plan is a **$5/month minimum**, billed separately from any account plan, and R2/D1 usage beyond their free tiers bills the payment method on file.
+- **R2 requires a credit card or PayPal on file to enable**, even when you only intend to use the free tier. There is no card-free R2 activation; the checkout flow requires a payment method because any usage beyond the free tier is billable immediately.
+- **Terraform itself is free**: the official Terraform CLI with the local backend (used here) incurs no charge and no Terraform Cloud account is required. Avoid Terraform Cloud/Enterprise consumption beyond its free tier if you want to stay at $0.
+
+See docs/operations.md for spending limits and cost controls.
