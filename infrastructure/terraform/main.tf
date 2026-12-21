@@ -19,10 +19,13 @@ resource "cloudflare_d1_database" "policy" {
   }
 }
 
-# R2 bucket `madain-terraform-state` already exists (provisioned via the
-# dashboard). Terraform does not create it — it only binds the Worker to it
-# by name, so no R2 create permission is required on the API token. The
-# bucket holds Terraform state and scheduled backups.
+# R2 bucket holding Terraform state and scheduled backups. Managed by
+# Terraform via import of the existing dashboard-provisioned bucket
+# (madain-terraform-state), so it is not recreated on apply.
+resource "cloudflare_r2_bucket" "tfstate" {
+  account_id = var.account_id
+  name       = var.r2_bucket_name
+}
 
 # The provider has no native D1 SQL migration resource. This provisioner
 # invokes Cloudflare's supported cf migration CLI; D1's ledger makes retries safe.
@@ -67,7 +70,7 @@ resource "cloudflare_workers_script" "madain" {
     {
       type = "r2_bucket"
       name = "BACKUPS"
-      bucket_name = var.r2_bucket_name
+      bucket_name = cloudflare_r2_bucket.tfstate.name
     },
     {
       type = "plain_text"

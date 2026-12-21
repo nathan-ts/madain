@@ -29,9 +29,9 @@ variable "r2_bucket_name" {
 }
 
 variable "backup_retention_gb" {
-  description = "R2 storage threshold (GB) at which the scheduled cleanup Worker deletes oldest backups."
+  description = "R2 storage threshold (GB) at which the scheduled cleanup Worker deletes oldest backups (80% of the 10 GB free tier)."
   type        = number
-  default     = 9
+  default     = 8
 }
 
 variable "backup_keep_count" {
