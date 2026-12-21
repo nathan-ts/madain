@@ -57,9 +57,17 @@ export async function authenticate(
 
   const token = match[1];
 
+  // Agent bearer tokens (from onboarding/materialization) are validated via
+  // pepper hash against agents.token_hash, regardless of prefix. Check this
+  // first so mat_-prefixed bearer tokens are not mistaken for OAuth access
+  // tokens and looked up (without pepper) in oauth_access_tokens.
+  const agent = await authenticateBearer(request, env);
+  if (agent) return agent;
+
+  // OAuth access tokens (from /oauth/token) are validated via the OAuth table.
   if (token.startsWith("mat_")) {
     return validateAccessToken(env, token);
   }
 
-  return authenticateBearer(request, env);
+  return null;
 }
