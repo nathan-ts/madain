@@ -75,3 +75,5 @@ The GitHub App should have only permissions required by implemented operations, 
 4. Write/update/delete operations and commit audit.
 5. Protected-path administration and policy revisioning.
 6. Quotas, rate limits, monitoring and recovery drills.
+
+# smoke: push-to-main auto-deploy verification 2026-12-21T07:38:00Z
