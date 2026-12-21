@@ -24,7 +24,13 @@ import {
   buildProtectedResourceMetadata,
   sha256,
 } from "./oauth";
-import type { Agent, Env, PathRule, OAuthClient, PendingRegistration } from "./types";
+import type {
+  Agent,
+  Env,
+  PathRule,
+  OAuthClient,
+  PendingRegistration,
+} from "./types";
 
 async function loadRules(env: Env): Promise<PathRule[]> {
   const result = await env.DB.prepare(
@@ -60,6 +66,43 @@ function hasScope(agent: Agent, scope: string): boolean {
 function getBaseUrl(request: Request): string {
   const url = new URL(request.url);
   return `${url.protocol}//${url.host}`;
+}
+
+const GB = 1024 * 1024 * 1024;
+
+// Deletes the oldest backup objects in the R2 bucket once total stored size
+// exceeds the retention threshold, always keeping the newest keepCount.
+// Class B list + Class A delete ops stay well within the Workers Free tier
+// for a daily/weekly cron. R2 Standard has a 10 GB free tier; Infrequent
+// Access has no free tier, so backups stay in Standard and are deleted—not
+// archived—when over the threshold.
+async function cleanupBackups(env: Env, ctx: ExecutionContext): Promise<void> {
+  const retentionBytes = Number(env.BACKUP_RETENTION_GB ?? 9) * GB;
+  const keepCount = Math.max(0, Number(env.BACKUP_KEEP_COUNT ?? 5));
+
+  const listed = await env.BACKUPS.list();
+  const objects = (listed.objects ?? []).slice();
+  const totalSize = objects.reduce(
+    (sum: number, o) => sum + Number(o.size ?? 0),
+    0,
+  );
+  if (totalSize <= retentionBytes) return;
+
+  // Oldest first by upload timestamp.
+  objects.sort(
+    (a, b) =>
+      (a.uploaded ?? new Date(0)).getTime() -
+      (b.uploaded ?? new Date(0)).getTime(),
+  );
+
+  // Always keep the newest keepCount; delete oldest until under threshold.
+  const deletable = objects.slice(0, Math.max(0, objects.length - keepCount));
+  let freed = 0;
+  for (const obj of deletable) {
+    if (totalSize - freed <= retentionBytes) break;
+    await env.BACKUPS.delete(obj.key);
+    freed += obj.size;
+  }
 }
 
 function createServer(env: Env, agent: Agent) {
@@ -397,17 +440,32 @@ function createServer(env: Env, agent: Agent) {
           .run();
 
         // Create branch via GitHub API - use latest commit SHA on default branch as base
-        const repoResp = await githubRequest(env, "/repos/" + env.GITHUB_REPOSITORY);
-        const repoData = await repoResp.json() as { default_branch?: string };
+        const repoResp = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY,
+        );
+        const repoData = (await repoResp.json()) as { default_branch?: string };
         const defaultBranch = repoData.default_branch || "main";
-        const refResp = await githubRequest(env, "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch);
-        const refData = await refResp.json() as { object?: { sha?: string } };
+        const refResp = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
+        );
+        const refData = (await refResp.json()) as { object?: { sha?: string } };
         const latestCommitSha = refData.object?.sha;
         if (!latestCommitSha) {
-          await audit(env, agent.agent_id, "write", canonical, "error", "FAILED_TO_GET_LATEST_COMMIT");
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "FAILED_TO_GET_LATEST_COMMIT",
+          );
           return {
             isError: true,
-            content: [{ type: "text", text: "Failed to get latest commit SHA." }],
+            content: [
+              { type: "text", text: "Failed to get latest commit SHA." },
+            ],
           };
         }
 
@@ -423,7 +481,14 @@ function createServer(env: Env, agent: Agent) {
         );
         if (!createRefResponse.ok) {
           const errorText = await createRefResponse.text();
-          await audit(env, agent.agent_id, "write", canonical, "error", "CREATE_BRANCH_FAILED");
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "CREATE_BRANCH_FAILED",
+          );
           return {
             isError: true,
             content: [{ type: "text", text: "Failed to create branch." }],
@@ -439,12 +504,15 @@ function createServer(env: Env, agent: Agent) {
         };
         const fileResponse = await githubRequest(
           env,
-          "/repos/" + env.GITHUB_REPOSITORY + "/contents/" + canonical.split("/").map(encodeURIComponent).join("/"),
+          "/repos/" +
+            env.GITHUB_REPOSITORY +
+            "/contents/" +
+            canonical.split("/").map(encodeURIComponent).join("/"),
           { method: "GET" },
         );
         let currentFileSha: string | null = null;
         if (fileResponse.ok) {
-          const fileData = await fileResponse.json() as { sha?: string };
+          const fileData = (await fileResponse.json()) as { sha?: string };
           currentFileSha = fileData.sha ?? null;
         }
         if (currentFileSha) {
@@ -452,12 +520,22 @@ function createServer(env: Env, agent: Agent) {
         }
         const putResponse = await githubRequest(
           env,
-          "/repos/" + env.GITHUB_REPOSITORY + "/contents/" + canonical.split("/").map(encodeURIComponent).join("/"),
+          "/repos/" +
+            env.GITHUB_REPOSITORY +
+            "/contents/" +
+            canonical.split("/").map(encodeURIComponent).join("/"),
           { method: "PUT", body: JSON.stringify(putBody) },
         );
         if (!putResponse.ok) {
           const errorText = await putResponse.text();
-          await audit(env, agent.agent_id, "write", canonical, "error", "WRITE_FILE_FAILED");
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "WRITE_FILE_FAILED",
+          );
           return {
             isError: true,
             content: [{ type: "text", text: "Failed to write file." }],
@@ -469,7 +547,16 @@ function createServer(env: Env, agent: Agent) {
           title: title,
           head: newBranch,
           base: defaultBranch,
-          body: summary + "\n\n---\n**Agent:** " + agent.agent_id + "\n**Root:** " + agent.root_path + "\n**Path:** " + canonical + "\n**Base SHA:** " + baseSha,
+          body:
+            summary +
+            "\n\n---\n**Agent:** " +
+            agent.agent_id +
+            "\n**Root:** " +
+            agent.root_path +
+            "\n**Path:** " +
+            canonical +
+            "\n**Base SHA:** " +
+            baseSha,
         });
         const prResponse = await githubRequest(
           env,
@@ -478,13 +565,23 @@ function createServer(env: Env, agent: Agent) {
         );
         if (!prResponse.ok) {
           const errorText = await prResponse.text();
-          await audit(env, agent.agent_id, "write", canonical, "error", "CREATE_PR_FAILED");
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "CREATE_PR_FAILED",
+          );
           return {
             isError: true,
             content: [{ type: "text", text: "Failed to create pull request." }],
           };
         }
-        const prData = await prResponse.json() as { number?: number; html_url?: string };
+        const prData = (await prResponse.json()) as {
+          number?: number;
+          html_url?: string;
+        };
         const prNumber = prData.number ?? 0;
         const prUrl = prData.html_url ?? null;
 
@@ -494,26 +591,31 @@ function createServer(env: Env, agent: Agent) {
           .bind(prNumber, prUrl, now, proposalId)
           .run();
 
-        await audit(env, agent.agent_id, "write", canonical, "allow", "PROPOSED");
-        return {
-          content: [{ type: "text", text: JSON.stringify({
-            proposal_id: proposalId,
-            state: "dispatched",
-            pr_number: prNumber,
-            pr_url: prUrl,
-            idempotent: false,
-          }) }],
-        };
-      } catch (error) {
-        const errMsg = error instanceof Error ? error.message : "UNKNOWN";
         await audit(
           env,
           agent.agent_id,
           "write",
           canonical,
-          "error",
-          errMsg,
+          "allow",
+          "PROPOSED",
         );
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                proposal_id: proposalId,
+                state: "dispatched",
+                pr_number: prNumber,
+                pr_url: prUrl,
+                idempotent: false,
+              }),
+            },
+          ],
+        };
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : "UNKNOWN";
+        await audit(env, agent.agent_id, "write", canonical, "error", errMsg);
         return {
           isError: true,
           content: [{ type: "text", text: "Proposal failed: " + errMsg }],
@@ -958,30 +1060,51 @@ async function handleOnboardRegister(
     return new Response("Method not allowed", { status: 405 });
   }
 
-  let body: { agent_id?: unknown; display_name?: unknown; root_path?: unknown; scopes_json?: unknown; redirect_uris_json?: unknown };
+  let body: {
+    agent_id?: unknown;
+    display_name?: unknown;
+    root_path?: unknown;
+    scopes_json?: unknown;
+    redirect_uris_json?: unknown;
+  };
   try {
     body = await request.json();
   } catch {
     return Response.json({ error: "invalid_json" }, { status: 400 });
   }
 
-  const { agent_id, display_name, root_path, scopes_json, redirect_uris_json } = body;
+  const { agent_id, display_name, root_path, scopes_json, redirect_uris_json } =
+    body;
 
   if (typeof agent_id !== "string" || !validateAgentId(agent_id)) {
     return Response.json(
-      { error: "invalid_agent_id", error_description: "agent_id must match ^[a-z0-9][a-z0-9_-]{0,63}$" },
+      {
+        error: "invalid_agent_id",
+        error_description: "agent_id must match ^[a-z0-9][a-z0-9_-]{0,63}$",
+      },
       { status: 400 },
     );
   }
-  if (typeof display_name !== "string" || display_name.length < 1 || display_name.length > 128) {
+  if (
+    typeof display_name !== "string" ||
+    display_name.length < 1 ||
+    display_name.length > 128
+  ) {
     return Response.json(
-      { error: "invalid_display_name", error_description: "display_name must be 1-128 characters" },
+      {
+        error: "invalid_display_name",
+        error_description: "display_name must be 1-128 characters",
+      },
       { status: 400 },
     );
   }
   if (typeof root_path !== "string" || !validateRootPath(root_path)) {
     return Response.json(
-      { error: "invalid_root_path", error_description: "root_path must be a single path segment, not 'shared'" },
+      {
+        error: "invalid_root_path",
+        error_description:
+          "root_path must be a single path segment, not 'shared'",
+      },
       { status: 400 },
     );
   }
@@ -989,7 +1112,11 @@ async function handleOnboardRegister(
   const scopes = parseScopes(scopes_json);
   if (!scopes) {
     return Response.json(
-      { error: "invalid_scopes", error_description: "scopes_json must be a JSON array of 'memory:read' and/or 'memory:write'" },
+      {
+        error: "invalid_scopes",
+        error_description:
+          "scopes_json must be a JSON array of 'memory:read' and/or 'memory:write'",
+      },
       { status: 400 },
     );
   }
@@ -997,7 +1124,10 @@ async function handleOnboardRegister(
   const redirectUris = parseRedirectUris(redirect_uris_json);
   if (!redirectUris) {
     return Response.json(
-      { error: "invalid_redirect_uris", error_description: "redirect_uris_json must be a JSON array of strings" },
+      {
+        error: "invalid_redirect_uris",
+        error_description: "redirect_uris_json must be a JSON array of strings",
+      },
       { status: 400 },
     );
   }
@@ -1005,10 +1135,15 @@ async function handleOnboardRegister(
   // Reject if agent already exists (active or revoked)
   const existing = await env.DB.prepare(
     "SELECT agent_id FROM agents WHERE agent_id = ?",
-  ).bind(agent_id).first();
+  )
+    .bind(agent_id)
+    .first();
   if (existing) {
     return Response.json(
-      { error: "agent_exists", error_description: `Agent ${agent_id} already exists` },
+      {
+        error: "agent_exists",
+        error_description: `Agent ${agent_id} already exists`,
+      },
       { status: 409 },
     );
   }
@@ -1016,10 +1151,15 @@ async function handleOnboardRegister(
   // Reject if pending registration already exists for this agent_id
   const pending = await env.DB.prepare(
     "SELECT pending_id FROM pending_registrations WHERE agent_id = ? AND status IN ('pending','approved')",
-  ).bind(agent_id).first();
+  )
+    .bind(agent_id)
+    .first();
   if (pending) {
     return Response.json(
-      { error: "pending_exists", error_description: `A pending registration already exists for ${agent_id}` },
+      {
+        error: "pending_exists",
+        error_description: `A pending registration already exists for ${agent_id}`,
+      },
       { status: 409 },
     );
   }
@@ -1052,9 +1192,14 @@ async function handleOnboardRegister(
   });
 }
 
-async function authenticateOnboard(request: Request, env: Env): Promise<boolean> {
+async function authenticateOnboard(
+  request: Request,
+  env: Env,
+): Promise<boolean> {
   if (!env.ONBOARD_ADMIN_TOKEN) return false;
-  const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(request.headers.get("authorization") ?? "");
+  const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(
+    request.headers.get("authorization") ?? "",
+  );
   if (!match) return false;
   const provided = match[1];
   return constantTimeEq(provided, env.ONBOARD_ADMIN_TOKEN);
@@ -1063,7 +1208,8 @@ async function authenticateOnboard(request: Request, env: Env): Promise<boolean>
 function constantTimeEq(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let result = 0;
-  for (let i = 0; i < a.length; i++) result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  for (let i = 0; i < a.length; i++)
+    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return result === 0;
 }
 
@@ -1092,17 +1238,25 @@ async function handleOnboardApprove(
   }
   if (action !== "approve" && action !== "reject") {
     return Response.json(
-      { error: "invalid_action", error_description: "action must be 'approve' or 'reject'" },
+      {
+        error: "invalid_action",
+        error_description: "action must be 'approve' or 'reject'",
+      },
       { status: 400 },
     );
   }
 
   const row = await env.DB.prepare(
     "SELECT * FROM pending_registrations WHERE pending_id = ? AND status = 'pending'",
-  ).bind(pending_id).first<PendingRegistration>();
+  )
+    .bind(pending_id)
+    .first<PendingRegistration>();
   if (!row) {
     return Response.json(
-      { error: "not_found", error_description: "No pending registration found" },
+      {
+        error: "not_found",
+        error_description: "No pending registration found",
+      },
       { status: 404 },
     );
   }
@@ -1113,7 +1267,11 @@ async function handleOnboardApprove(
     )
       .bind(nowISO(), pending_id)
       .run();
-    return Response.json({ pending_id, agent_id: row.agent_id, status: "rejected" });
+    return Response.json({
+      pending_id,
+      agent_id: row.agent_id,
+      status: "rejected",
+    });
   }
 
   // Approve: create agent, OAuth client, and path rule, then mark approved.
@@ -1122,7 +1280,10 @@ async function handleOnboardApprove(
   const tokenHash = await hashSecret(env.AGENT_TOKEN_PEPPER, bearerToken);
   const clientId = "mc_" + generateToken("");
   const clientSecret = generateToken("mcs_");
-  const clientSecretHash = await hashSecret(env.AGENT_TOKEN_PEPPER, clientSecret);
+  const clientSecretHash = await hashSecret(
+    env.AGENT_TOKEN_PEPPER,
+    clientSecret,
+  );
 
   const now = nowISO();
 
@@ -1131,7 +1292,14 @@ async function handleOnboardApprove(
     `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
      VALUES (?, ?, ?, ?, ?, 'active', ?)`,
   )
-    .bind(agentId, row.display_name, tokenHash, row.root_path, row.scopes_json, now)
+    .bind(
+      agentId,
+      row.display_name,
+      tokenHash,
+      row.root_path,
+      row.scopes_json,
+      now,
+    )
     .run();
 
   // Create OAuth client
@@ -1179,7 +1347,8 @@ async function handleOnboardApprove(
     bearer_token: bearerToken,
     client_id: clientId,
     client_secret: clientSecret,
-    message: "Save credentials now — bearer_token and client_secret are shown only once.",
+    message:
+      "Save credentials now — bearer_token and client_secret are shown only once.",
   });
 }
 
@@ -1192,7 +1361,10 @@ async function materializeRegistration(
   const tokenHash = await hashSecret(env.AGENT_TOKEN_PEPPER, bearerToken);
   const clientId = "mc_" + generateToken("");
   const clientSecret = generateToken("mcs_");
-  const clientSecretHash = await hashSecret(env.AGENT_TOKEN_PEPPER, clientSecret);
+  const clientSecretHash = await hashSecret(
+    env.AGENT_TOKEN_PEPPER,
+    clientSecret,
+  );
 
   const now = nowISO();
 
@@ -1201,7 +1373,14 @@ async function materializeRegistration(
     `INSERT INTO agents (agent_id, display_name, token_hash, root_path, scopes_json, status, created_at)
      VALUES (?, ?, ?, ?, ?, 'active', ?)`,
   )
-    .bind(agentId, row.display_name, tokenHash, row.root_path, row.scopes_json, now)
+    .bind(
+      agentId,
+      row.display_name,
+      tokenHash,
+      row.root_path,
+      row.scopes_json,
+      now,
+    )
     .run();
 
   // Create OAuth client
@@ -1249,7 +1428,8 @@ async function materializeRegistration(
     bearer_token: bearerToken,
     client_id: clientId,
     client_secret: clientSecret,
-    message: "Save credentials now — bearer_token and client_secret are shown only once.",
+    message:
+      "Save credentials now — bearer_token and client_secret are shown only once.",
   });
 }
 
@@ -1275,7 +1455,9 @@ async function handleOnboardStatus(
 
   const row = await env.DB.prepare(
     "SELECT * FROM pending_registrations WHERE pending_id = ?",
-  ).bind(pending_id).first<PendingRegistration>();
+  )
+    .bind(pending_id)
+    .first<PendingRegistration>();
   if (!row) {
     return Response.json(
       { error: "not_found", error_description: "No registration found" },
@@ -1303,7 +1485,10 @@ async function handleOnboardStatus(
     pending_id: row.pending_id,
     agent_id: row.agent_id,
     status: row.status,
-    message: row.status === "pending" ? "Awaiting owner approval." : "Registration was rejected.",
+    message:
+      row.status === "pending"
+        ? "Awaiting owner approval."
+        : "Registration was rejected.",
   });
 }
 
@@ -1318,8 +1503,11 @@ async function handleOnboardPending(
   // Optional admin token; without it, list is status-only (no secrets)
   let isAdmin = false;
   if (env.ONBOARD_ADMIN_TOKEN) {
-    const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(request.headers.get("authorization") ?? "");
-    if (match && constantTimeEq(match[1], env.ONBOARD_ADMIN_TOKEN)) isAdmin = true;
+    const match = /^Bearer ([A-Za-z0-9._~-]+)$/.exec(
+      request.headers.get("authorization") ?? "",
+    );
+    if (match && constantTimeEq(match[1], env.ONBOARD_ADMIN_TOKEN))
+      isAdmin = true;
   }
 
   const result = await env.DB.prepare(
@@ -1411,5 +1599,13 @@ export default {
         { status: 500 },
       );
     }
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    ctx.waitUntil(cleanupBackups(env, ctx));
   },
 };
