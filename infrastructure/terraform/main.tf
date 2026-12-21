@@ -68,8 +68,8 @@ resource "cloudflare_workers_script" "madain" {
       id   = cloudflare_d1_database.policy.id
     },
     {
-      type = "r2_bucket"
-      name = "BACKUPS"
+      type        = "r2_bucket"
+      name        = "BACKUPS"
       bucket_name = cloudflare_r2_bucket.tfstate.name
     },
     {
