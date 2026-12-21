@@ -32,7 +32,7 @@ jobs:
       - run: npm run build
       - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.10.5"
+          terraform_version: "1.17.3"
       - run: terraform fmt -check -recursive infrastructure/terraform
       - name: Validate Terraform
         run: |
@@ -67,7 +67,7 @@ jobs:
         run: npm install --global cf@1
       - uses: hashicorp/setup-terraform@v3
         with:
-          terraform_version: "1.10.5"
+          terraform_version: "1.17.3"
       - name: Configure R2 backend
         env:
           ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

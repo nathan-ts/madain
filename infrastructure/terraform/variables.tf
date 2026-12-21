@@ -10,7 +10,7 @@ variable "worker_name" {
 variable "d1_database_name" {
   description = "D1 policy database name."
   type        = string
-  default     = "madain-d1"
+  default     = "madain-policy"
 }
 variable "compatibility_date" {
   description = "Workers runtime compatibility date."
