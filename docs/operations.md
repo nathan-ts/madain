@@ -113,7 +113,7 @@ R2 has no spending limit, so Cloudflare will not automatically delete objects or
 
 - `cloudflare_r2_bucket.tfstate` — R2 bucket for Terraform state + backups (created by `main.tf`).
 - `cloudflare_workers_cron_trigger.backup_cleanup` — Cron Trigger (default daily at midnight UTC, `var.backup_cleanup_cron`) that invokes the Worker's `scheduled` handler (`src/index.ts`).
-- The Worker lists bucket objects, and when total size exceeds `var.backup_retention_GB` (default 9 GB), deletes the oldest objects while always keeping the newest `var.backup_keep_count` (default 5). Class B list + Class A delete ops stay inside the Workers Free tier for a daily/weekly run.
+- The Worker lists bucket objects, and when total size exceeds `var.backup_retention_GB` (default 8 GB, 80% of the 10 GB R2 Standard free tier), deletes the oldest objects while always keeping the newest `var.backup_keep_count` (default 5). Class B list + Class A delete ops stay inside the Workers Free tier for a daily/weekly run.
 - Deletion is irreversible — alert before acting, and keep the most recent backup.
 
 R2 usage beyond the free tier bills the payment method on file. Do not rely on removing the payment method to stop R2 billing: once R2 is enabled, the card cannot simply be removed; deleting buckets plus cancelling the R2 subscription is the only way to stop all R2 billing.
