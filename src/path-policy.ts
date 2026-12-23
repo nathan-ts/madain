@@ -55,24 +55,33 @@ export function canAccess(
     .filter((rule) => rule.enabled === 1 && matches(rule, path));
 
   if (applicable.length > 0) {
-    // Most-specific matching rule wins (longest path).
+    // Most-specific matching rule wins (longest path). When several rules tie
+    // on specificity, merge their deny/allow lists (deny overrules allow).
     const maxLen = Math.max(...applicable.map((r) => r.path.length));
     const mostSpecific = applicable.filter((r) => r.path.length === maxLen);
-    const rule = mostSpecific[0];
+
+    const denyList: string[] = [];
+    const allowList: string[] = [];
+    for (const rule of mostSpecific) {
+      denyList.push(
+        ...parseAgents(
+          action === "read" ? rule.read_deny_agents_json : rule.write_deny_agents_json,
+        ),
+      );
+      allowList.push(
+        ...parseAgents(
+          action === "read" ? rule.read_agents_json : rule.write_agents_json,
+        ),
+      );
+    }
 
     // Deny list overrules allow list (IAM semantics).
-    const denyList = parseAgents(
-      action === "read" ? rule.read_deny_agents_json : rule.write_deny_agents_json,
-    );
     if (agentInList(agent.agent_id, denyList)) return false;
 
     // Explicit allow list.
-    const allowList = parseAgents(
-      action === "read" ? rule.read_agents_json : rule.write_agents_json,
-    );
     if (agentInList(agent.agent_id, allowList)) return true;
 
-    // Agent not in allow or deny list of the most-specific rule → deny.
+    // Agent not in allow or deny list of the most-specific rules → deny.
     return false;
   }
 
