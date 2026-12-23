@@ -585,7 +585,10 @@ function createServer(env: Env, agent: Agent) {
         const prNumber = prData.number ?? 0;
         const prUrl = prData.html_url ?? null;
 
-        // Enable auto-merge so the PR lands without manual review.
+        // Auto-land the proposal: merge the PR directly so accepted writes
+        // reach main without manual review. Best-effort; if merge fails the
+        // PR stays open for manual merge and the proposal still records
+        // state=dispatched.
         try {
           await githubRequest(
             env,
@@ -593,11 +596,11 @@ function createServer(env: Env, agent: Agent) {
               env.GITHUB_REPOSITORY +
               "/pulls/" +
               prNumber +
-              "/auto-merge",
+              "/merge",
             { method: "PUT", body: JSON.stringify({ merge_method: "merge" }) },
           );
         } catch {
-          // Auto-merge is best-effort; the PR remains open for manual merge.
+          // Merge is best-effort; the PR remains open for manual merge.
         }
 
         await env.DB.prepare(
