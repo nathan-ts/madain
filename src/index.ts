@@ -1335,16 +1335,17 @@ async function handleOnboardApprove(
     )
     .run();
 
-  // Create path rule for agent's root (write access only; shared/ read+write covered by wildcard rules)
+  // Create path rule for agent's root (read + write access; shared/ read+write covered by wildcard rules)
   await env.DB.prepare(
     `INSERT INTO path_rules (rule_id, path, match_type, read_agents_json, write_agents_json, enabled, reason)
-     VALUES (?, ?, 'prefix', '[]', ?, 1, ?)`,
+     VALUES (?, ?, 'prefix', ?, ?, 1, ?)`,
   )
     .bind(
       `rule_${agentId}_root_write`,
       agentId,
       JSON.stringify([agentId]),
-      `Allow ${agentId} to write to its root`,
+      JSON.stringify([agentId]),
+      `Allow ${agentId} to read and write to its root`,
     )
     .run();
 
@@ -1416,16 +1417,17 @@ async function materializeRegistration(
     )
     .run();
 
-  // Create path rule for agent's root (write access only; shared/ read+write covered by wildcard rules)
+  // Create path rule for agent's root (read + write access; shared/ read+write covered by wildcard rules)
   await env.DB.prepare(
     `INSERT INTO path_rules (rule_id, path, match_type, read_agents_json, write_agents_json, enabled, reason)
-     VALUES (?, ?, 'prefix', '[]', ?, 1, ?)`,
+     VALUES (?, ?, 'prefix', ?, ?, 1, ?)`,
   )
     .bind(
       `rule_${agentId}_root_write`,
       agentId,
       JSON.stringify([agentId]),
-      `Allow ${agentId} to write to its root`,
+      JSON.stringify([agentId]),
+      `Allow ${agentId} to read and write to its root`,
     )
     .run();
 
