@@ -180,12 +180,13 @@ PKCE `S256` is mandatory. Refresh tokens are supported (`grant_type: refresh_tok
 
 A proposal returned with state `dispatched` is complete: the PR was created and the Worker attempted the direct merge. The state is not updated when the PR merges, and a failed merge leaves the PR open with the state still `dispatched`, so check `pr_url` if merge certainty matters. See [Architecture](architecture.md#proposal-states).
 
-Path policy is default-deny. Muse can:
+Access is controlled by IAM-style D1 path rules. Under the configured baseline, Muse can:
 
-- Read `shared/**` (wildcard read rule).
-- Write `shared/**` (wildcard write rule).
-- Write to its own root `muse/**`.
-- Not read or write any other path unless an additional path rule is added.
+- Read repository paths broadly, except namespaces restricted by applicable protected path rules.
+- Write to its own root (`muse/**`) and `shared/**`, unless a more-specific rule denies or restricts the path.
+- Not write to another agent's root by default.
+
+The path-policy evaluator fails closed for paths without an applicable grant. Live path-rule entries are maintained in D1 and are not published in this repository.
 
 ## Credential security
 
@@ -200,4 +201,4 @@ Path policy is default-deny. Muse can:
 | `401 Unauthorized` on `/mcp` | Missing/invalid bearer token | Re-poll `/onboard/status` to recover credentials, or re-onboard |
 | `404` on `/onboard/status` | Wrong `pending_id` | Use the `pending_id` returned by `/onboard` |
 | Credentials not returned | Not yet approved | Wait for owner approval, then poll again |
-| `Access denied.` on a path | Path policy denies | Confirm the path is under `shared/` or `muse/`; request a path-rule change from the owner |
+| `Access denied.` on a path | Path policy denies | Check whether a protected D1 path rule applies; ask the owner to review the path policy |
