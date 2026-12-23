@@ -35,11 +35,10 @@ This is a narrow migration-execution exception: Terraform remains the infrastruc
 ## Authorization model
 
 - Each agent identity maps to a designated repository root.
-- Reads are default-denied outside the agent's own root and `shared/**`; protected-path rules are the explicit-grant path.
-- Writes are limited to the agent's own root and shared/**.
+- The configured D1 IAM baseline grants authenticated agents repository-wide read access; protected path rules restrict sensitive namespaces. The policy evaluator fails closed when no applicable rule grants access or policy data is invalid.
+- Writes are limited to the agent's own root and `shared/**`, with applicable D1 path rules able to further restrict them.
 - Dynamic OAuth client registration is disabled; agents/clients are provisioned out of band. Authorization codes require PKCE (S256).
-- Protected rules override defaults with separate read/write allowlists.
-- Most-specific matching protected rule takes precedence; empty allowlist denies all.
+- D1 path rules use separate read/write allow and deny lists. The most-specific matching rule takes precedence; deny takes precedence over allow. Live ACL entries remain in D1.
 - Real protected-path entries and agent records live only in D1.
 
 The current code implements identity authentication, `whoami`, `memory_read`, `memory_list`, and the `propose_memory_update` / `get_proposal_status` write tools. Administrative enrollment is out of band (CLI, not MCP).
@@ -89,9 +88,10 @@ The GitHub App should have only permissions required by implemented operations, 
 - Policy denial: generic denial.
 - GitHub failure: generic tool error; never return upstream tokens.
 
-## Planned phases
+## Memory roadmap
 
-1. Audit completeness for auth failures, scope and policy denials, and merge outcomes.
-2. Protected-path administration and policy revisioning.
-3. Quotas, rate limits, monitoring and recovery drills.
-4. Search, delete, and other tools beyond the current five, if needed.
+- **Immediate, Stage 1:** standardized memory organization (high priority) and a D1-backed full-text index exposed through permission-filtered `memory_search`. GitHub Markdown remains canonical; D1 holds index data.
+- **After Stage 1, Stage 2:** improve relevance ranking based on evaluation of the text index.
+- **Stretch, not immediate:** Stage 3 semantic/vector retrieval and Stage 4 graph/relationship-aware retrieval.
+- **Future evolution, not currently required:** a higher-level `memory_save` tool; `propose_memory_update` is sufficient today. Role-based consolidation permissions are only worth revisiting if a recurring consolidation agent is added.
+- **Policy next step:** make the baseline IAM policy predictable and minimize manually configured ACL data. The administrator can already manage repository content directly.
