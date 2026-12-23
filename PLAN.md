@@ -55,6 +55,13 @@ Agent (any MCP client)
 
 Non-goals: no general GitHub API proxy, no shell, no GitHub App Secrets/Admin/Workflows permissions. The GitHub App holds **Contents: write + Pull Requests: write** only; the Worker creates branches, writes files, and opens PRs directly via the GitHub REST API. No workflow dispatch is used, avoiding GitHub Actions run consumption on private repositories.
 
+**Live fix (2026-12-23):** Agent root path rules previously granted write-only access
+(read_agents_json='[]'), so agents could not read their own root through Madain MCP.
+This blocked the agent-memory sync from verifying existing files under muse/.
+Fixed in D1 (read_agents_json=['agentId'] for kilo, muse, gemini) and in enrollment
+code (handleOnboardApprove, materializeRegistration) so new agents get read+write on
+their root automatically.
+
 ## Flagged issues and their resolutions
 
 1. **Proposal workflow scope is preliminary.** The workflow documentation suggests any `shared/*` + own folder + new files are permitted, while the current script only allows existing `.md` files under one configured shared path. _Resolution, two steps:_ (a) a Phase-2 task corrects the workflow documentation to match the current script and decisions D1–D4; (b) the workflow expansion (W2) then makes the target scope true. Until (b) lands, the documentation must be read as target state, not current behavior.
