@@ -50,15 +50,15 @@ Each agent has an individual revocable token mapped to a fixed root and scopes. 
 
 ## ADR-009 — Default and protected path permissions
 
-**Status:** Accepted; default-read part superseded by ADR-012
+**Status:** Accepted; read-policy clarification supersedes ADR-012 (2026-12-23)
 
-Default reads are allowed except protected paths. Default writes are limited to the agent's own folder and shared/**. Protected rules override defaults with separate read/write allowlists. Real rules live only in D1.
+The configured D1 IAM baseline grants broad repository read access, with protected path rules restricting sensitive namespaces. Writes are limited to the agent's own folder and `shared/**`, with D1 rules able to further restrict. The policy evaluator fails closed when no applicable rule grants access. Live rules remain private in D1.
 
-## ADR-012 — Default-deny reads, no dynamic registration, mandatory PKCE
+## ADR-012 — Disable dynamic registration and require PKCE
 
-**Status:** Accepted (2026-12-18 security fix; supersedes the default-read part of ADR-009)
+**Status:** Accepted (2026-12-18); its read-policy setting is superseded by the D1 IAM baseline clarification dated 2026-12-23.
 
-A live review found open dynamic registration plus default-allow reads let an unauthenticated caller mint an agent and read most of the repository. Reads are now default-denied outside the agent root and `shared/**` (allowlist rules grant exceptions), `/oauth/register` returns 403 and is no longer advertised, and authorization codes require PKCE S256. Protected-resource metadata is published for MCP OAuth discovery. Remaining gap: `/oauth/authorize` has no owner consent step and should sit behind owner authentication before new clients are enrolled.
+A security review identified risks from dynamic client registration. `/oauth/register` returns 403 and is not advertised; authorization codes require PKCE S256; protected-resource metadata is published for MCP OAuth discovery. The configured D1 path rules establish broad authenticated read access with protected namespaces restricted. `/oauth/authorize` still lacks owner consent and should be protected by owner authentication before onboarding new clients.
 
 ## ADR-010 — Public source, private policy
 
@@ -88,3 +88,10 @@ The D1 proposal record moves `pending` → `dispatched` and never transitions ag
 - Worker secrets: https://developers.cloudflare.com/workers/configuration/secrets/
 
 Terraform validation, npm installation, type-check, tests, build and live integration tests must be run before production deployment.
+
+
+## ADR-014 — Predictable D1 IAM baseline and memory roadmap
+
+**Status:** Accepted (2026-12-23)
+
+Keep GitHub Markdown as the canonical memory store. D1 stores identities, IAM path rules, audit/proposal metadata, and (planned) a searchable full-text index. The configured access baseline grants repository-wide read access to authenticated agents while path rules restrict sensitive namespaces; writes remain limited to each agent's own root and `shared/**`, subject to policy. The immediate roadmap prioritizes standardized memory organization, then a D1-backed full-text search index. Better ranking follows the text index. Semantic/vector and graph retrieval are stretch projects. A higher-level `memory_save` tool and role-based consolidation permissions are future evolutions, not current requirements; direct administrator repository access is sufficient for now.
