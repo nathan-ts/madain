@@ -585,6 +585,21 @@ function createServer(env: Env, agent: Agent) {
         const prNumber = prData.number ?? 0;
         const prUrl = prData.html_url ?? null;
 
+        // Enable auto-merge so the PR lands without manual review.
+        try {
+          await githubRequest(
+            env,
+            "/repos/" +
+              env.GITHUB_REPOSITORY +
+              "/pulls/" +
+              prNumber +
+              "/auto-merge",
+            { method: "PUT", body: JSON.stringify({ merge_method: "merge" }) },
+          );
+        } catch {
+          // Auto-merge is best-effort; the PR remains open for manual merge.
+        }
+
         await env.DB.prepare(
           `UPDATE proposals SET state = 'dispatched', pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
         )
