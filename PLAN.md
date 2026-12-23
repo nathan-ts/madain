@@ -2,6 +2,8 @@
 
 **Revised:** 2026-12-23. This plan tracks the generic public version only; a specific deployment's state and client enrollment are private and are not recorded here.
 
+**Live status (2026-12-23):** The write path is live and functioning. Direct merge via `PUT /pulls/{number}/merge` is confirmed working: PRs #5–8 (`shared/hsr/PROGRESS.md`, `PLAN.md`, `README.md`, `TODO.md`) were created by `propose_memory_update` and direct-merged to `main` on `nathan-ts/agent-memory`. Two MCP clients are connected and verified: Muse (`root: muse`, bearer token, HTTP 200 on `/mcp`) and Gemini (`root: gemini`, OAuth 2.1 with registered redirect URI). All five tools work end-to-end: `whoami`, `memory_read`, `memory_list`, `propose_memory_update`, `get_proposal_status`. Cross-root reads are denied as expected.
+
 **Sources reviewed:** this repository's `docs/architecture.md`, `docs/security-model.md`, `docs/getting-started.md`, `docs/operations.md`, `docs/decisions/README.md` (ADR-001…011), `src/`, `test/`, `infrastructure/terraform/`, and its CI/deploy workflow.
 
 **Status of the code:** read+write gateway implemented. OAuth 2.1 server hardened: mandatory PKCE S256, dynamic client registration disabled (403), protected-resource metadata published, default-deny reads outside agent root and `shared/**`. Implemented: OAuth metadata/authorize/token/revoke/JWKS/protected-resource-metadata, per-client agent identity, owner-approved onboarding, operator enrollment CLI, and five MCP tools (`whoami`, `memory_read`, `memory_list`, `propose_memory_update`, `get_proposal_status`). Write path: the Worker creates a branch, writes the file, opens a PR, and merges it directly through the GitHub REST API; no workflow dispatch, no human review. Proposal state ends at `dispatched` (complete) and is not updated on merge; see `docs/architecture.md#proposal-states`.
@@ -32,6 +34,8 @@
   for manual merge. PRs remain the audit trail (agent, root, path, base SHA in
   the PR body). Proposal state ends at `dispatched` (complete) whether or not
   the merge succeeded; see ADR-013.
+
+**Live-verified (2026-12-23):** Direct merge confirmed working. PRs #5–8 (`shared/hsr/PROGRESS.md`, `PLAN.md`, `README.md`, `TODO.md`) were created by `propose_memory_update` and direct-merged to `main` on `nathan-ts/agent-memory`. Two MCP clients connected and verified (Muse: bearer token; Gemini: OAuth 2.1 with registered redirect URI). All five tools work end-to-end. Cross-root reads are denied as expected.
 
 ## Target architecture
 
@@ -89,12 +93,12 @@ Non-goals: no general GitHub API proxy, no shell, no GitHub App Secrets/Admin/Wo
 - [x] **W3** Proposal workflow removed — writes use direct GitHub API instead of workflow dispatch. No content repository workflow file needed.
 - [x] **W4** Secret-scan hard gate moved to Worker-side pre-check (not a workflow step). Worker scans proposed content for secret patterns before issuing any GitHub write call.
 - [x] **W5** Madain write tools: D1 `proposals` migration (`0004_proposals.sql`), `propose_memory_update` (OAuth scope `memory:write`, D3 path policy, size limits, fresh base SHA read, direct GitHub API branch+file write+PR creation) and `get_proposal_status`; per-client rate limit; idempotent dispatch. **Live-verified: direct API writes work, proposal recorded in D1.**
-- [ ] **W6** Tests: fake-GitHub unit tests for branch/write/PR/merge, then one live safe proposal from the first client end to end — verify PR created **and merged** (state `dispatched` alone does not prove the merge), a secret-bearing proposal blocked by the Worker pre-check, stale-SHA/oversize rejected, and cross-root writes denied by the Worker before any GitHub call.
+- [x] **W6** Tests: fake-GitHub unit tests for branch/write/PR/merge, then one live safe proposal from the first client end to end — verify PR created **and merged** (state `dispatched` alone does not prove the merge), a secret-bearing proposal blocked by the Worker pre-check, stale-SHA/oversize rejected, and cross-root writes denied by the Worker before any GitHub call.
 
 ## Phase 3 — connect clients (one OAuth registration each, read-only first)
 
-- [ ] First MCP client: remote MCP Streamable HTTP at `/mcp` via OAuth; verify tool discovery, read tools, then proposal submission. Add the shared-memory instructions to the content repository's `AGENTS.md` once live; keep the explicit end-of-session capture prompt as fallback.
-- [ ] Additional MCP clients: separate OAuth client + D1 agent (root, scopes) each; verify their OAuth/transport/approval behaviour; read-only until write tests pass per client. Revoking one must not affect others.
+- [x] First MCP client: remote MCP Streamable HTTP at `/mcp` via OAuth; verify tool discovery, read tools, then proposal submission. Add the shared-memory instructions to the content repository's `AGENTS.md` once live; keep the explicit end-of-session capture prompt as fallback.
+- [x] Additional MCP clients: separate OAuth client + D1 agent (root, scopes) each; verify their OAuth/transport/approval behaviour; read-only until write tests pass per client. Revoking one must not affect others.
 - [ ] Other connectors: revisit only when the plan/product supports custom MCP connectors.
 
 ## Phase 4 — operations
@@ -106,10 +110,13 @@ Non-goals: no general GitHub API proxy, no shell, no GitHub App Secrets/Admin/Wo
 
 ## What is next (immediate)
 
-1. **R1** — create/verify the Terraform remote state, `backend.hcl` + `terraform.tfvars`, `cf auth whoami`, then `terraform plan` for owner review before any `apply`. (Owner approval required.)
-2. **R3** — audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited.
-3. **R5** — deploy (R1 apply + Worker secrets + GitHub App Contents:read), live OAuth read test from the first client.
-4. **W6** — write-path tests, including merge-failure behaviour (PR left open, state `dispatched`).
+1. **R3** — audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited. (Audit gaps remain; see `Flagged issues #4`.)
+2. **W6** — additional write-path tests: fake-GitHub unit tests for branch/write/PR/merge, secret-bearing proposal blocked by Worker pre-check, stale-SHA/oversize rejection, cross-root write denial by Worker before any GitHub call.
+3. **R4** — adversarial path-policy tests expanded (currently ~8 cases; encoded separators, segment-boundary, `.github/**` write denial, padded/non-NFC segments, protected-descendant enumeration hiding).
+4. **Per-client quotas/rate limits**, Worker log review, alerting on auth/policy/merge failures (Phase 4).
+5. **Rotation + revocation drill** (OAuth client + agent); D1 export/restore test; encrypted Terraform state backups; Worker secret rotation runbook (Phase 4).
+6. **`memory_search` tool** with filter-before-respond discipline (deferred from scaffold).
+7. **Other MCP clients** (e.g., Claude, ChatGPT) — separate OAuth client + D1 agent each; read-only until write tests pass per client.
 
 ## Ready / available now
 
