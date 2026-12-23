@@ -1,6 +1,6 @@
 # Get started
 
-This guide sets up accounts, credentials, local Terraform state, initial infrastructure and deployment. The current code is an **incomplete scaffold**, not production-ready.
+This guide sets up accounts, credentials, local Terraform state, initial infrastructure and deployment. Madain is a **deployed, live-verified MCP gateway**. This guide describes reproducing the public implementation; setup still requires private credentials, D1 policy configuration, and validation in the target account.
 
 ## Required accounts and tools
 
@@ -145,9 +145,9 @@ After changing Worker code:
 
 After adding a numbered SQL file under migrations/, use the same plan/apply sequence. The provisioner runs when migration file names/content change; D1's migration ledger skips already-applied files. Never edit an applied migration.
 
-## Current limitations
+## Current capabilities and roadmap
 
-The current Worker implements identity authentication, `whoami`, file read and directory listing, and proposal writes that the Worker lands by direct PR merge (see [Architecture](architecture.md#write-model)). Delete and search tools, protected-path administration, and full adversarial and live GitHub integration tests remain incomplete. Review the security model before connecting production agents or sensitive memory.
+The Worker supports per-client authentication, `whoami`, `memory_read`, `memory_list`, `propose_memory_update`, and `get_proposal_status`; accepted proposals are merged directly by the Worker (see [Architecture](architecture.md#write-model)). Search is not implemented yet. The immediate roadmap is standardized memory organization (high priority), followed by a D1-backed full-text index (`memory_search`); relevance ranking follows that index. Semantic/vector and graph retrieval are stretch projects. D1 IAM path rules govern reads and writes; review [Security model](security-model.md) before onboarding agents.
 
 ## Cloudflare free tier and billing guardrails (as of 2026-12-20)
 
