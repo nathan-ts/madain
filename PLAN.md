@@ -2,7 +2,7 @@
 
 **Revised:** 2026-12-23. This plan tracks the generic public version only; a specific deployment's state and client enrollment are private and are not recorded here.
 
-**Live status (2026-12-23):** The write path is live and functioning. Direct merge via `PUT /pulls/{number}/merge` is confirmed working: PRs #5–8 (`shared/hsr/PROGRESS.md`, `PLAN.md`, `README.md`, `TODO.md`) were created by `propose_memory_update` and direct-merged to `main` on `nathan-ts/agent-memory`. Two MCP clients are connected and verified: Muse (`root: muse`, bearer token, HTTP 200 on `/mcp`) and Gemini (`root: gemini`, OAuth 2.1 with registered redirect URI). All five tools work end-to-end: `whoami`, `memory_read`, `memory_list`, `propose_memory_update`, `get_proposal_status`. Cross-root reads are denied as expected.
+**Live status (2026-12-23):** The write path is live and functioning. Direct merge via `PUT /pulls/{number}/merge` is confirmed working: PRs #5–8 were created by `propose_memory_update` and merged to `main` on the configured memory repository. Muse and Gemini clients are connected and verified. All five MCP tools work end-to-end. Authorization is IAM-style and enforced from D1 path rules: the configured baseline grants repository-wide reads, while protected path rules restrict sensitive namespaces; writes are constrained to each agent's own root and `shared/**` (subject to applicable rules).
 
 **Sources reviewed:** this repository's `docs/architecture.md`, `docs/security-model.md`, `docs/getting-started.md`, `docs/operations.md`, `docs/decisions/README.md` (ADR-001…011), `src/`, `test/`, `infrastructure/terraform/`, and its CI/deploy workflow.
 
@@ -35,7 +35,7 @@
   the PR body). Proposal state ends at `dispatched` (complete) whether or not
   the merge succeeded; see ADR-013.
 
-**Live-verified (2026-12-23):** Direct merge confirmed working. PRs #5–8 (`shared/hsr/PROGRESS.md`, `PLAN.md`, `README.md`, `TODO.md`) were created by `propose_memory_update` and direct-merged to `main` on `nathan-ts/agent-memory`. Two MCP clients connected and verified (Muse: bearer token; Gemini: OAuth 2.1 with registered redirect URI). All five tools work end-to-end. Cross-root reads are denied as expected.
+**Live-verified (2026-12-23):** Direct merge confirmed working and two MCP clients connected. D1 contains the active IAM/path-rule policy; public docs describe its policy pattern without exposing live ACL entries.
 
 ## Target architecture
 
@@ -117,13 +117,23 @@ their root automatically.
 
 ## What is next (immediate)
 
-1. **R3** — audit completeness: OAuth/auth failures, scope denials, policy denials, proposal dispatch, scan outcome, merge outcome audited. (Audit gaps remain; see `Flagged issues #4`.)
-2. **W6** — additional write-path tests: fake-GitHub unit tests for branch/write/PR/merge, secret-bearing proposal blocked by Worker pre-check, stale-SHA/oversize rejection, cross-root write denial by Worker before any GitHub call.
-3. **R4** — adversarial path-policy tests expanded (currently ~8 cases; encoded separators, segment-boundary, `.github/**` write denial, padded/non-NFC segments, protected-descendant enumeration hiding).
-4. **Per-client quotas/rate limits**, Worker log review, alerting on auth/policy/merge failures (Phase 4).
-5. **Rotation + revocation drill** (OAuth client + agent); D1 export/restore test; encrypted Terraform state backups; Worker secret rotation runbook (Phase 4).
-6. **`memory_search` tool** with filter-before-respond discipline (deferred from scaffold).
-7. **Other MCP clients** (e.g., Claude, ChatGPT) — separate OAuth client + D1 agent each; read-only until write tests pass per client.
+The following is the prioritized memory-system roadmap, not a claim that these features already exist.
+
+1. **High priority — standardized memory organization.** Define a consistent folder taxonomy, document types, and lightweight metadata conventions for the canonical GitHub memory repository.
+2. **Immediate — Stage 1: D1-backed full-text index and `memory_search`.** Add a D1 text index over GitHub-canonical Markdown and expose permission-filtered search. GitHub remains the source of truth; D1 stores searchable index data only. Search results must follow the same authorization filtering as reads and listings.
+3. **After Stage 1 — Stage 2: better relevance ranking.** Tune ranking after the baseline index is implemented and evaluated (e.g. term relevance, title/path/tag signals, recency as a tie-breaker).
+4. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
+5. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
+
+### Stretch projects (not immediate plan steps)
+
+- **Stage 3 — semantic/vector retrieval** and **Stage 4 — graph/relationship-aware memory** are stretch projects. Revisit only after the text index and relevance ranking have proven useful.
+- A `memory_save`/higher-level write endpoint is a future convenience evolution; `propose_memory_update` is sufficient for the current workflow.
+- Roles or a dedicated consolidation agent with broad read/write access may become relevant if a recurring automated memory-consolidation tool is introduced. This is not currently prioritized; the administrator can manage the repository directly.
+
+### Related projects to monitor
+
+[MARM memory](https://github.com/Lyellr88/marm-memory) is a relevant reference. Competitors mentioned in its discussion include [Graphiti](https://github.com/getzep/graphiti), [Mem0](https://github.com/mem0ai/mem0), and [HEROdb](https://github.com/HEROdb). These are comparison points, not dependencies or a commitment to adopt their architecture.
 
 ## Ready / available now
 
