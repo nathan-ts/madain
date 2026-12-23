@@ -19,9 +19,8 @@ The initial scaffold has no safe token enrollment, rotation or administrative re
 - Identity-to-root mapping is fixed for the agent.
 - Writes are limited to its own root and `shared/**`.
 - Dynamic client registration is disabled and authorization codes require PKCE (S256). The authorize endpoint still has no owner consent step — put it behind owner authentication (e.g. Cloudflare Access) before enrolling new clients.
-- Reads are default-denied outside the agent's own root and `shared/**`; an allowlist rule is required for any other path.
-- Enabled protected rules override defaults; most-specific match wins.
-- Separate explicit read/write allowlists; empty lists deny all.
+- The configured D1 IAM baseline grants authenticated agents repository-wide read access. Path rules restrict sensitive namespaces. This is a policy configuration baseline; the evaluator itself fails closed when no applicable rule grants access or policy data is invalid.
+- Enabled D1 path rules are IAM-style: separate read/write allow and deny lists; most-specific match wins and deny overrides allow. Empty or unmatched policy does not grant access.
 - Policy is loaded from D1 for each operation; unavailable or malformed policy fails closed.
 - Enumeration tools must filter before responding. Never expose unauthorized names, paths, snippets, hashes or counts.
 
@@ -29,7 +28,7 @@ The initial scaffold has no safe token enrollment, rotation or administrative re
 
 Use relative POSIX repository paths. Reject absolute paths, empty/dot/dot-dot segments, backslashes, percent-encoded paths, control characters, non-NFC Unicode, whitespace-padded segments and reserved dot-prefixed paths. Use segment-boundary checks, never naive prefix checks.
 
-The current validator is preliminary and needs adversarial testing before production.
+The path validator rejects traversal and malformed paths; its behavior is covered by adversarial path-policy tests. Continue extending these tests as policy features evolve.
 
 ## GitHub App scope
 
@@ -43,4 +42,4 @@ Record agent, action, canonical path, outcome, timestamp, result code and commit
 
 ## Limitations
 
-A compromised Worker or GitHub App can access repository content within the App installation's permissions. GitHub collaborators with direct repository access bypass gateway ACLs. Cloudflare account administrators and GitHub App owners are trusted administrators. D1 policy is not tamper-proof against a Cloudflare account administrator. The initial code is incomplete and has not undergone penetration or integration testing.
+A compromised Worker or GitHub App can access repository content within the App installation's permissions. GitHub collaborators with direct repository access bypass gateway ACLs. Cloudflare account administrators and GitHub App owners are trusted administrators. D1 policy is not tamper-proof against a Cloudflare account administrator. Madain is deployed and its MCP read/write path has been live-verified, but this does not constitute a penetration test or comprehensive security audit.
