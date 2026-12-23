@@ -2,6 +2,8 @@
 
 **Revised:** 2026-12-23. This plan tracks the generic public version only; a specific deployment's state and client enrollment are private and are not recorded here.
 
+> **Plan navigation:** The Phase 0–4 checklist sections below retain historical implementation sequencing and task notes; they are not the current priority order. Use [What is next (immediate)](#what-is-next-immediate) for the active roadmap. Current state is deployed and live-verified; setup/verification items listed as not yet verified are reproduction notes for a fresh deployment, not statements that the live instance is offline.
+
 **Live status (2026-12-23):** The write path is live and functioning. Direct merge via `PUT /pulls/{number}/merge` is confirmed working: PRs #5–8 were created by `propose_memory_update` and merged to `main` on the configured memory repository. Muse and Gemini clients are connected and verified. All five MCP tools work end-to-end. Authorization is IAM-style and enforced from D1 path rules: the configured baseline grants repository-wide reads, while protected path rules restrict sensitive namespaces; writes are constrained to each agent's own root and `shared/**` (subject to applicable rules).
 
 **Sources reviewed:** this repository's `docs/architecture.md`, `docs/security-model.md`, `docs/getting-started.md`, `docs/operations.md`, `docs/decisions/README.md` (ADR-001…011), `src/`, `test/`, `infrastructure/terraform/`, and its CI/deploy workflow.
@@ -15,11 +17,7 @@
   (`memory:read` / `memory:write`). The OAuth client identity _is_ how Madain knows
   which agent is calling. The scaffold's bearer-token `authenticate()` is interim
   only and is retired when the OAuth server lands (Phase 1, R2b).
-- **D2 — Reads default-allow (superseded by ADR-012: reads are now default-denied outside the agent root and `shared/**`).** Any authenticated agent may read any path **except**
-  paths covered by a D1 protected rule (most-specific rule wins; explicit
-  read/write allowlists; empty list denies). Owner-accepted consequence: another
-  agent's folder is readable unless a protected rule covers it — Phase 1 must seed
-  protected rules for anything genuinely private _before_ enrolling real agents.
+- **D2 — Broad baseline read with protected namespaces.** The configured D1 IAM policy grants authenticated agents read access across the repository, while D1 path rules restrict sensitive namespaces. Most-specific matching rule wins; separate read/write allow and deny lists apply, with deny taking precedence. The policy evaluator itself fails closed when no rule matches or policy data is invalid.
 - **D3 — Writes restricted.** Write denied except under the agent's own root or
   `shared/**` (a protected rule may further restrict). Current `canAccess`
   behaviour; unchanged.
