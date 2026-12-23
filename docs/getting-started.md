@@ -147,7 +147,7 @@ After adding a numbered SQL file under migrations/, use the same plan/apply sequ
 
 ## Current limitations
 
-The current Worker only scaffolds identity authentication, whoami, file read and directory listing. Write/update/delete/search, token enrollment/rotation, protected-path administration, full adversarial tests and live GitHub integration tests remain incomplete. Do not connect production agents or sensitive memory until those controls are implemented and reviewed.
+The current Worker implements identity authentication, `whoami`, file read and directory listing, and proposal writes that the Worker lands by direct PR merge (see [Architecture](architecture.md#write-model)). Delete and search tools, protected-path administration, and full adversarial and live GitHub integration tests remain incomplete. Review the security model before connecting production agents or sensitive memory.
 
 ## Cloudflare free tier and billing guardrails (as of 2026-12-20)
 

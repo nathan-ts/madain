@@ -175,9 +175,10 @@ PKCE `S256` is mandatory. Refresh tokens are supported (`grant_type: refresh_tok
 | `whoami` | Return authenticated agent identity and root path | none |
 | `memory_read` | Read one text file from the private repo | `memory:read` |
 | `memory_list` | List directory entries (protected descendants hidden) | `memory:read` |
-| `memory_search` | Full-text search across memory files | `memory:read` |
-| `propose_memory_update` | Propose a memory file update via PR | `memory:write` |
-| `get_proposal_status` | Return status of a submitted proposal | none |
+| `propose_memory_update` | Write a memory file via a PR the Worker merges directly | `memory:write` |
+| `get_proposal_status` | Return the D1 record for a submitted proposal | none |
+
+A proposal returned with state `dispatched` is complete: the PR was created and the Worker attempted the direct merge. The state is not updated when the PR merges, and a failed merge leaves the PR open with the state still `dispatched`, so check `pr_url` if merge certainty matters. See [Architecture](architecture.md#proposal-states).
 
 Path policy is default-deny. Muse can:
 

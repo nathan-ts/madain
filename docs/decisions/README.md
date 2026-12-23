@@ -50,7 +50,7 @@ Each agent has an individual revocable token mapped to a fixed root and scopes. 
 
 ## ADR-009 — Default and protected path permissions
 
-**Status:** Accepted; enforcement incomplete
+**Status:** Accepted; default-read part superseded by ADR-012
 
 Default reads are allowed except protected paths. Default writes are limited to the agent's own folder and shared/**. Protected rules override defaults with separate read/write allowlists. Real rules live only in D1.
 
@@ -71,6 +71,14 @@ Public repository contains code and example policy only. Credentials, agent toke
 **Status:** Accepted
 
 Gateway rules protect only clients using Madain. For data that must be inaccessible to the GitHub App or repository collaborators, use a separate private repository.
+
+## ADR-013 — Worker-decided writes, direct PR merge, dispatched is terminal
+
+**Status:** Accepted
+
+`propose_memory_update` is the only write path. The Worker validates identity, scope, path policy, and content, then creates a branch, writes the file, opens a PR, and merges it directly through the GitHub REST API. There is no human review step and no GitHub Actions dispatch. GitHub's auto-merge endpoint is not used because `allow_auto_merge` cannot be toggled through the REST API. The merge is best-effort: on failure the PR stays open for manual merge.
+
+The D1 proposal record moves `pending` → `dispatched` and never transitions again. `dispatched` means processing is complete, not that the merge is confirmed. `get_proposal_status` reads only the D1 record and does not query GitHub, so clients must not poll for a `merged` state; the schema values `merged`, `rejected`, and `failed` are reserved and currently unused. Merge certainty comes from the PR itself.
 
 ## Official documentation
 

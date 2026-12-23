@@ -1,6 +1,6 @@
 # Architecture
 
-**Status:** Initial design and implementation scaffold, 2026-12-09. Not production-ready.
+**Status:** Read+write gateway implemented. OAuth 2.1 per-client authentication, five MCP tools, and Worker-decided proposal writes with direct merge.
 
 ## Purpose and boundaries
 
@@ -42,7 +42,29 @@ This is a narrow migration-execution exception: Terraform remains the infrastruc
 - Most-specific matching protected rule takes precedence; empty allowlist denies all.
 - Real protected-path entries and agent records live only in D1.
 
-The current code implements identity authentication, whoami, memory_read, memory_list, and propose_memory_update / get_proposal_status write tools. Administrative enrollment is out of band (CLI, not MCP).
+The current code implements identity authentication, `whoami`, `memory_read`, `memory_list`, and the `propose_memory_update` / `get_proposal_status` write tools. Administrative enrollment is out of band (CLI, not MCP).
+
+## Write model
+
+`propose_memory_update` is the only write path. There is no direct commit tool and no human review step. For an accepted proposal the Worker, acting through the GitHub App installation token:
+
+1. Validates identity, `memory:write` scope, path policy, and content (including the Worker-side secret-pattern pre-check) before any GitHub call.
+2. Records the proposal in D1 as `pending`, with an idempotency key derived from agent, path, and content. A repeat submission with the same key returns the existing proposal instead of writing again.
+3. Creates a branch from the default branch head (POST /git/refs), writes the file on it (PUT /contents/{path}), and opens a pull request (POST /pulls). The PR is the audit trail: agent, root, path, and base SHA are recorded in its body.
+4. Merges the PR directly (PUT /pulls/{number}/merge). GitHub's auto-merge endpoint is not used, because `allow_auto_merge` cannot be toggled through the REST API.
+5. Marks the proposal `dispatched` with the PR number and URL, and returns that state to the caller.
+
+The merge is best-effort. If it fails, the PR stays open for manual merge and the proposal still records `dispatched`. No GitHub Actions workflow is dispatched at any point.
+
+## Proposal states
+
+`get_proposal_status` reads the D1 `proposals` record. It does not query GitHub, so the state never changes after the Worker finishes processing the submission. In particular, it is not updated when the PR merges.
+
+| State | Meaning |
+|-------|---------|
+| `pending` | Recorded in D1; the Worker has not finished the GitHub calls. A proposal can remain `pending` if branch creation, the file write, or PR creation fails, because those failures return an error to the caller without a state transition. |
+| `dispatched` | **Complete.** The PR was created and the Worker attempted the direct merge. This is the terminal state for a processed proposal. It does not by itself guarantee the merge succeeded: if the merge failed, the PR is still open. Check the PR (`pr_url`) when merge certainty matters. Do not poll for a later state. |
+| `merged`, `rejected`, `failed` | Reserved in the schema. The current Worker never sets them. |
 
 ## Secrets and state
 
@@ -69,11 +91,7 @@ The GitHub App should have only permissions required by implemented operations, 
 
 ## Planned phases
 
-1. Scaffold and Terraform/D1 foundation.
-2. Token enrollment, revocation and rotation.
-3. Complete read/list/search filtering and tests.
-4. Write/update/delete operations and commit audit.
-5. Protected-path administration and policy revisioning.
-6. Quotas, rate limits, monitoring and recovery drills.
-
-# smoke: push-to-main auto-deploy verification 2026-12-21T07:38:00Z
+1. Audit completeness for auth failures, scope and policy denials, and merge outcomes.
+2. Protected-path administration and policy revisioning.
+3. Quotas, rate limits, monitoring and recovery drills.
+4. Search, delete, and other tools beyond the current five, if needed.
