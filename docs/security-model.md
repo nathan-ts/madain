@@ -38,7 +38,7 @@ GitHub App credentials and the agent-token pepper are **not** passed through Ter
 
 ## Auditing
 
-Record agent, action, canonical path, outcome, timestamp, result code, matched authorization rule IDs and commit SHA when applicable. Proposal metadata retains the agent ID, path, rule IDs and resulting GitHub commit SHA. The commit message and PR body repeat the agent ID, rule IDs and proposal ID for repository-side auditability. Never record document bodies, bearer tokens, installation tokens, private keys or request headers. Audit events are automatically deleted after 90 days; proposal records and their authorization provenance are not covered by this audit-log retention policy.
+Record agent, action, canonical path, outcome, timestamp, result code, matched authorization rule IDs and commit SHA when applicable. The PR body is the durable proposal archive and contains the complete structured metadata (proposal ID, submission time, agent/root, title, summary, path, base SHA, authorization rule IDs and commit SHA). The commit message independently records agent/root, path, base SHA, rule IDs, proposal ID and submission time. D1 stores only a compact idempotency/status index (proposal ID, agent ID, idempotency key, rule IDs, commit SHA, PR reference, state and timestamps), retained for 90 days. After expiry, the PR and commit history remain the source of truth; idempotent retry protection and `get_proposal_status` lookup no longer apply. Never record document bodies, bearer tokens, installation tokens, private keys or request headers in D1 audit or proposal metadata.
 
 ## Limitations
 
