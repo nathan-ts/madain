@@ -448,7 +448,7 @@ function createServer(env: Env, agent: Agent) {
         );
 
         // Check for existing proposal with same idempotency key
-        const existing = await env.DB.prepare(
+        const existingInIndex = await env.DB.prepare(
           "SELECT proposal_id, state, pr_number, pr_url, authorization_rule_ids_json, github_commit_sha FROM proposal_dedup WHERE idempotency_key = ?",
         )
           .bind(idempotencyKey)
@@ -460,6 +460,28 @@ function createServer(env: Env, agent: Agent) {
             authorization_rule_ids_json: string;
             github_commit_sha: string | null;
           }>();
+
+        // A request can land on the old Worker between migration and code
+        // upload. Honor any such legacy record during its normal 90-day
+        // idempotency window rather than creating a duplicate PR.
+        const legacyCutoff = new Date(
+          Date.now() - PROPOSAL_INDEX_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+        ).toISOString();
+        const legacyExisting = existingInIndex
+          ? null
+          : await env.DB.prepare(
+              "SELECT proposal_id, state, pr_number, pr_url, authorization_rule_ids_json, github_commit_sha FROM proposals WHERE idempotency_key = ? AND created_at >= ?",
+            )
+              .bind(idempotencyKey, legacyCutoff)
+              .first<{
+                proposal_id: string;
+                state: string;
+                pr_number: number | null;
+                pr_url: string | null;
+                authorization_rule_ids_json: string;
+                github_commit_sha: string | null;
+              }>();
+        const existing = existingInIndex ?? legacyExisting;
 
         if (existing) {
           await audit(
@@ -756,13 +778,26 @@ function createServer(env: Env, agent: Agent) {
     },
     async ({ proposal_id }) => {
       try {
-        const proposal = await env.DB.prepare(
+        const indexedProposal = await env.DB.prepare(
           `SELECT proposal_id, agent_id, idempotency_key, authorization_rule_ids_json,
                 github_commit_sha, pr_number, pr_url, state, created_at, updated_at
          FROM proposal_dedup WHERE proposal_id = ?`,
         )
           .bind(proposal_id)
           .first();
+        const legacyCutoff = new Date(
+          Date.now() - PROPOSAL_INDEX_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+        ).toISOString();
+        const legacyProposal = indexedProposal
+          ? null
+          : await env.DB.prepare(
+              `SELECT proposal_id, agent_id, idempotency_key, authorization_rule_ids_json,
+                      github_commit_sha, pr_number, pr_url, state, created_at, updated_at
+               FROM proposals WHERE proposal_id = ? AND created_at >= ?`,
+            )
+              .bind(proposal_id, legacyCutoff)
+              .first();
+        const proposal = indexedProposal ?? legacyProposal;
 
         if (!proposal) {
           return {
