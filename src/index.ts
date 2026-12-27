@@ -84,6 +84,7 @@ const GB = 1024 * 1024 * 1024;
 const AUDIT_RETENTION_DAYS = 90;
 const AUDIT_CLEANUP_BATCH_SIZE = 1000;
 const AUDIT_CLEANUP_MAX_BATCHES = 10;
+const PROPOSAL_INDEX_RETENTION_DAYS = 90;
 
 // Retain detailed audit events for 90 days. Process bounded batches so a
 // backlog cannot consume an unbounded share of the D1 daily write allowance.
@@ -108,6 +109,33 @@ async function cleanupAuditLog(env: Env): Promise<void> {
       .run();
 
     if (!result.success) throw new Error("AUDIT_RETENTION_CLEANUP_FAILED");
+    if ((result.meta?.changes ?? 0) < AUDIT_CLEANUP_BATCH_SIZE) break;
+  }
+}
+
+// Keep only compact idempotency/status metadata in D1. GitHub PRs and their
+// commits are the durable proposal archive. Expire compact lookup records
+// after 90 days; the PR remains available in the repository.
+async function cleanupProposalIndex(env: Env): Promise<void> {
+  const cutoff = new Date(
+    Date.now() - PROPOSAL_INDEX_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+
+  for (let batch = 0; batch < AUDIT_CLEANUP_MAX_BATCHES; batch++) {
+    const result = await env.DB.prepare(
+      `DELETE FROM proposal_dedup
+       WHERE proposal_id IN (
+         SELECT proposal_id
+         FROM proposal_dedup
+         WHERE created_at < ?
+         ORDER BY created_at
+         LIMIT ${AUDIT_CLEANUP_BATCH_SIZE}
+       )`,
+    )
+      .bind(cutoff)
+      .run();
+
+    if (!result.success) throw new Error("PROPOSAL_INDEX_CLEANUP_FAILED");
     if ((result.meta?.changes ?? 0) < AUDIT_CLEANUP_BATCH_SIZE) break;
   }
 }
@@ -421,7 +449,7 @@ function createServer(env: Env, agent: Agent) {
 
         // Check for existing proposal with same idempotency key
         const existing = await env.DB.prepare(
-          "SELECT proposal_id, state, pr_number, pr_url, authorization_rule_ids_json, github_commit_sha FROM proposals WHERE idempotency_key = ?",
+          "SELECT proposal_id, state, pr_number, pr_url, authorization_rule_ids_json, github_commit_sha FROM proposal_dedup WHERE idempotency_key = ?",
         )
           .bind(idempotencyKey)
           .first<{
@@ -468,18 +496,17 @@ function createServer(env: Env, agent: Agent) {
           "prop_" + crypto.randomUUID().replace(/-/g, "").slice(0, 32);
         const now = new Date().toISOString();
 
-        // Record proposal as pending
+        // Record only compact retry/status metadata in D1. The full proposal
+        // (title, summary, path, base SHA and authorization context) is
+        // archived in the GitHub PR body and commit metadata below.
         await env.DB.prepare(
-          `INSERT INTO proposals (proposal_id, agent_id, client_id, title, summary, path, base_sha, idempotency_key, authorization_rule_ids_json, state, created_at, updated_at)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          `INSERT INTO proposal_dedup
+           (proposal_id, agent_id, idempotency_key, authorization_rule_ids_json, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
         )
           .bind(
             proposalId,
             agent.agent_id,
-            title,
-            summary,
-            canonical,
-            baseSha,
             idempotencyKey,
             JSON.stringify(authorization.matchedRuleIds),
             now,
@@ -549,10 +576,13 @@ function createServer(env: Env, agent: Agent) {
           message:
             "Propose: " + title.replace(/[\r\n]+/g, " ") +
             "\n\nAgent: " + agent.agent_id +
+            "\nRoot: " + agent.root_path +
+            "\nPath: " + canonical +
+            "\nBase-SHA: " + (baseSha ?? "new-file") +
             "\nAuthorization-Rule-IDs: " +
             JSON.stringify(authorization.matchedRuleIds) +
             "\nProposal-ID: " + proposalId +
-            "\nPath: " + canonical,
+            "\nSubmitted-At: " + now,
           content: contentB64,
           branch: newBranch,
         };
@@ -607,20 +637,25 @@ function createServer(env: Env, agent: Agent) {
           base: defaultBranch,
           body:
             summary +
-            "\n\n---\n**Agent:** " +
-            agent.agent_id +
-            "\n**Root:** " +
-            agent.root_path +
-            "\n**Path:** " +
-            canonical +
-            "\n**Base SHA:** " +
-            baseSha +
-            "\n**Authorization rule IDs:** " +
-            JSON.stringify(authorization.matchedRuleIds) +
-            "\n**Proposal ID:** " +
-            proposalId +
-            "\n**Commit SHA:** " +
-            (commitSha ?? "unavailable"),
+            "\n\n---\n**Proposal metadata (durable archive):**\n\n```json\n" +
+            JSON.stringify(
+              {
+                proposal_id: proposalId,
+                submitted_at: now,
+                agent_id: agent.agent_id,
+                agent_root: agent.root_path,
+                title,
+                summary,
+                path: canonical,
+                base_sha: baseSha,
+                authorization_rule_ids: authorization.matchedRuleIds,
+                github_commit_sha: commitSha,
+              },
+              null,
+              2,
+            ) +
+            "\n```\n\nGitHub's PR and commit history are the durable record. " +
+            "The corresponding compact D1 idempotency/status record expires after 90 days.",
         });
         const prResponse = await githubRequest(
           env,
@@ -668,7 +703,7 @@ function createServer(env: Env, agent: Agent) {
         }
 
         await env.DB.prepare(
-          `UPDATE proposals SET state = 'dispatched', pr_number = ?, pr_url = ?, github_commit_sha = ?, updated_at = ? WHERE proposal_id = ?`,
+          `UPDATE proposal_dedup SET state = 'dispatched', pr_number = ?, pr_url = ?, github_commit_sha = ?, updated_at = ? WHERE proposal_id = ?`,
         )
           .bind(prNumber, prUrl, commitSha, now, proposalId)
           .run();
@@ -722,9 +757,9 @@ function createServer(env: Env, agent: Agent) {
     async ({ proposal_id }) => {
       try {
         const proposal = await env.DB.prepare(
-          `SELECT proposal_id, agent_id, title, summary, path, base_sha, idempotency_key,
-                authorization_rule_ids_json, github_commit_sha, pr_number, pr_url, state, created_at, updated_at
-         FROM proposals WHERE proposal_id = ?`,
+          `SELECT proposal_id, agent_id, idempotency_key, authorization_rule_ids_json,
+                github_commit_sha, pr_number, pr_url, state, created_at, updated_at
+         FROM proposal_dedup WHERE proposal_id = ?`,
         )
           .bind(proposal_id)
           .first();
@@ -1695,7 +1730,11 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     ctx.waitUntil(
-      Promise.all([cleanupBackups(env, ctx), cleanupAuditLog(env)]),
+      Promise.all([
+        cleanupBackups(env, ctx),
+        cleanupAuditLog(env),
+        cleanupProposalIndex(env),
+      ]),
     );
   },
 };
