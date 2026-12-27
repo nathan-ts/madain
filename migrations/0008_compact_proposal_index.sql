@@ -27,4 +27,7 @@ SELECT
   github_commit_sha, pr_number, pr_url, state, created_at, updated_at
 FROM proposals;
 
-DELETE FROM proposals;
+-- Only remove verbose rows whose PR archive exists. Keep legacy rows
+-- without a PR: their full metadata has not yet been durably archived.
+DELETE FROM proposals
+WHERE pr_number IS NOT NULL AND pr_url IS NOT NULL;
