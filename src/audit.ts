@@ -8,9 +8,10 @@ export async function audit(
   outcome: "allow" | "deny" | "error",
   detailCode?: string,
   commitSha?: string,
+  authorizationRuleIds: string[] = [],
 ): Promise<void> {
   await env.DB.prepare(
-    "INSERT INTO audit_log (event_id, agent_id, action, path, outcome, detail_code, github_commit_sha) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO audit_log (event_id, agent_id, action, path, outcome, detail_code, github_commit_sha, authorization_rule_ids_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   )
     .bind(
       crypto.randomUUID(),
@@ -20,6 +21,7 @@ export async function audit(
       outcome,
       detailCode ?? null,
       commitSha ?? null,
+      JSON.stringify(authorizationRuleIds),
     )
     .run();
 }
