@@ -95,3 +95,10 @@ Terraform validation, npm installation, type-check, tests, build and live integr
 **Status:** Accepted (2026-12-23)
 
 Keep GitHub Markdown as the canonical memory store. D1 stores identities, IAM path rules, audit/proposal metadata, and (planned) a searchable full-text index. The configured access baseline grants repository-wide read access to authenticated agents while path rules restrict sensitive namespaces; writes remain limited to each agent's own root and `shared/**`, subject to policy. The immediate roadmap prioritizes standardized memory organization, then a D1-backed full-text search index. Better ranking follows the text index. Semantic/vector and graph retrieval are stretch projects. A higher-level `memory_save` tool and role-based consolidation permissions are future evolutions, not current requirements; direct administrator repository access is sufficient for now.
+
+
+## ADR-015 — Capture authorization provenance in proposal commits and metadata
+
+**Status:** Accepted
+
+Every authorization evaluation returns the IDs of all equally-specific path rules participating in its decision. The write workflow persists those IDs at authorization time in the D1 proposal and audit records; it does not infer them later from mutable policy. The Git commit message and PR body include the authenticated agent ID, rule IDs, proposal ID and target path. D1 also retains the GitHub commit SHA. A hard-coded deny or default deny has no granting rule ID; a denied policy evaluation may still report the matched rule IDs that participated in the deny decision. Tied rules are recorded as a sorted JSON array so deny-overrides and multi-rule decisions remain unambiguous.
