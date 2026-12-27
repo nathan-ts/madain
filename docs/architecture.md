@@ -49,9 +49,10 @@ The current code implements identity authentication, `whoami`, `memory_read`, `m
 
 1. Validates identity, `memory:write` scope, path policy, and content (including the Worker-side secret-pattern pre-check) before any GitHub call.
 2. Records the proposal in D1 as `pending`, with an idempotency key derived from agent, path, and content. A repeat submission with the same key returns the existing proposal instead of writing again.
-3. Creates a branch from the default branch head (POST /git/refs), writes the file on it (PUT /contents/{path}), and opens a pull request (POST /pulls). The PR is the audit trail: agent, root, path, and base SHA are recorded in its body.
-4. Merges the PR directly (PUT /pulls/{number}/merge). GitHub's auto-merge endpoint is not used, because `allow_auto_merge` cannot be toggled through the REST API.
-5. Marks the proposal `dispatched` with the PR number and URL, and returns that state to the caller.
+3. Persists the matched authorization rule IDs with the pending proposal. The evaluator returns all equally-specific rule IDs that participated in the allow decision; hard denies and default denies return no granting rule IDs. These IDs are captured at decision time, not reconstructed from mutable policy later.
+4. Creates a branch from the default branch head (POST /git/refs), writes the file on it (PUT /contents/{path}), and opens a pull request (POST /pulls). The Git commit message and PR body record the agent ID, authorization rule IDs, proposal ID and target path; the PR body also records root and base SHA. The commit SHA is retained in D1 proposal and audit metadata.
+5. Merges the PR directly (PUT /pulls/{number}/merge). GitHub's auto-merge endpoint is not used, because `allow_auto_merge` cannot be toggled through the REST API.
+6. Marks the proposal `dispatched` with the PR number and URL, and returns that state to the caller.
 
 The merge is best-effort. If it fails, the PR stays open for manual merge and the proposal still records `dispatched`. No GitHub Actions workflow is dispatched at any point.
 
