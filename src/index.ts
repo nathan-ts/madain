@@ -4,7 +4,7 @@ import { z } from "zod";
 import { authenticate } from "./auth";
 import { audit } from "./audit";
 import { getContents, getFileSha, githubRequest } from "./github";
-import { canAccess, canEnumerateEntry, normalizeRepoPath } from "./path-policy";
+import { canAccess, canEnumerateEntry, evaluateAccess, normalizeRepoPath } from "./path-policy";
 import {
   validateClientSecret,
   getClientById,
@@ -352,7 +352,8 @@ function createServer(env: Env, agent: Agent) {
 
       try {
         const rules = await loadRules(env);
-        if (!canAccess(agent, canonical, "write", rules)) {
+        const authorization = evaluateAccess(agent, canonical, "write", rules);
+        if (!authorization.allowed) {
           await audit(
             env,
             agent.agent_id,
@@ -360,6 +361,8 @@ function createServer(env: Env, agent: Agent) {
             canonical,
             "deny",
             "POLICY_DENIED",
+            undefined,
+            authorization.matchedRuleIds,
           );
           return {
             isError: true,
@@ -382,7 +385,7 @@ function createServer(env: Env, agent: Agent) {
 
         // Check for existing proposal with same idempotency key
         const existing = await env.DB.prepare(
-          "SELECT proposal_id, state, pr_number, pr_url FROM proposals WHERE idempotency_key = ?",
+          "SELECT proposal_id, state, pr_number, pr_url, authorization_rule_ids_json, github_commit_sha FROM proposals WHERE idempotency_key = ?",
         )
           .bind(idempotencyKey)
           .first<{
@@ -390,6 +393,8 @@ function createServer(env: Env, agent: Agent) {
             state: string;
             pr_number: number | null;
             pr_url: string | null;
+            authorization_rule_ids_json: string;
+            github_commit_sha: string | null;
           }>();
 
         if (existing) {
@@ -400,6 +405,8 @@ function createServer(env: Env, agent: Agent) {
             canonical,
             "allow",
             "IDEMPOTENT_RETRY",
+            existing.github_commit_sha ?? undefined,
+            JSON.parse(existing.authorization_rule_ids_json) as string[],
           );
           return {
             content: [
@@ -410,6 +417,8 @@ function createServer(env: Env, agent: Agent) {
                   state: existing.state,
                   pr_number: existing.pr_number,
                   pr_url: existing.pr_url,
+                  authorization_rule_ids: JSON.parse(existing.authorization_rule_ids_json),
+                  commit_sha: existing.github_commit_sha,
                   idempotent: true,
                 }),
               },
@@ -423,8 +432,8 @@ function createServer(env: Env, agent: Agent) {
 
         // Record proposal as pending
         await env.DB.prepare(
-          `INSERT INTO proposals (proposal_id, agent_id, client_id, title, summary, path, base_sha, idempotency_key, state, created_at, updated_at)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          `INSERT INTO proposals (proposal_id, agent_id, client_id, title, summary, path, base_sha, idempotency_key, authorization_rule_ids_json, state, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
         )
           .bind(
             proposalId,
@@ -434,6 +443,7 @@ function createServer(env: Env, agent: Agent) {
             canonical,
             baseSha,
             idempotencyKey,
+            JSON.stringify(authorization.matchedRuleIds),
             now,
             now,
           )
@@ -498,7 +508,12 @@ function createServer(env: Env, agent: Agent) {
         // Write file via GitHub API
         const contentB64 = btoa(unescape(encodeURIComponent(content)));
         const putBody: Record<string, unknown> = {
-          message: "Propose: " + title,
+          message:
+            "Propose: " + title.replace(/[\r\n]+/g, " ") +
+            "\n\nAgent: " + agent.agent_id +
+            "\nAuthorization-Rule-IDs: " + JSON.stringify(authorization.matchedRuleIds) +
+            "\nProposal-ID: " + proposalId +
+            "\nPath: " + canonical,
           content: contentB64,
           branch: newBranch,
         };
@@ -541,6 +556,10 @@ function createServer(env: Env, agent: Agent) {
             content: [{ type: "text", text: "Failed to write file." }],
           };
         }
+        const putData = (await putResponse.json()) as {
+          commit?: { sha?: string };
+        };
+        const commitSha = putData.commit?.sha ?? null;
 
         // Create PR via GitHub API
         const prBody = JSON.stringify({
@@ -556,7 +575,13 @@ function createServer(env: Env, agent: Agent) {
             "\n**Path:** " +
             canonical +
             "\n**Base SHA:** " +
-            baseSha,
+            baseSha +
+            "\n**Authorization rule IDs:** " +
+            JSON.stringify(authorization.matchedRuleIds) +
+            "\n**Proposal ID:** " +
+            proposalId +
+            "\n**Commit SHA:** " +
+            (commitSha ?? "unavailable"),
         });
         const prResponse = await githubRequest(
           env,
@@ -604,9 +629,9 @@ function createServer(env: Env, agent: Agent) {
         }
 
         await env.DB.prepare(
-          `UPDATE proposals SET state = 'dispatched', pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
+          `UPDATE proposals SET state = 'dispatched', pr_number = ?, pr_url = ?, github_commit_sha = ?, updated_at = ? WHERE proposal_id = ?`,
         )
-          .bind(prNumber, prUrl, now, proposalId)
+          .bind(prNumber, prUrl, commitSha, now, proposalId)
           .run();
 
         await audit(
@@ -616,6 +641,8 @@ function createServer(env: Env, agent: Agent) {
           canonical,
           "allow",
           "PROPOSED",
+          commitSha ?? undefined,
+          authorization.matchedRuleIds,
         );
         return {
           content: [
@@ -626,6 +653,8 @@ function createServer(env: Env, agent: Agent) {
                 state: "dispatched",
                 pr_number: prNumber,
                 pr_url: prUrl,
+                authorization_rule_ids: authorization.matchedRuleIds,
+                commit_sha: commitSha,
                 idempotent: false,
               }),
             },
@@ -655,7 +684,7 @@ function createServer(env: Env, agent: Agent) {
       try {
         const proposal = await env.DB.prepare(
           `SELECT proposal_id, agent_id, title, summary, path, base_sha, idempotency_key,
-                pr_number, pr_url, state, created_at, updated_at
+                authorization_rule_ids_json, github_commit_sha, pr_number, pr_url, state, created_at, updated_at
          FROM proposals WHERE proposal_id = ?`,
         )
           .bind(proposal_id)
