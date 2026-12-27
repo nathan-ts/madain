@@ -10,6 +10,10 @@ The Cloudflare Worker handles all proposal validation directly via GitHub REST A
 
 An accepted `propose_memory_update` creates a branch, writes the file, opens a PR, and merges it directly (PUT /pulls/{number}/merge), all in the Worker. The D1 proposal record ends in state `dispatched`, which means processing is complete. The state is not updated on merge, and a failed merge leaves the PR open with the state still `dispatched`. When investigating a write, check the PR linked from the proposal record (`pr_url`) rather than expecting a `merged` state. A proposal stuck in `pending` means the GitHub calls did not finish; check the audit log for the failure code. Full definitions are in [Architecture](architecture.md#proposal-states).
 
+## D1 audit retention
+
+The scheduled Worker cleanup retains detailed `audit_log` events for 90 days. The daily scheduled invocation deletes expired rows in batches of at most 1,000, with a maximum of 10 batches (10,000 rows) per run to bound D1 write usage. If a larger backlog exists, later daily runs continue pruning it. The existing `idx_audit_time` index supports the cutoff scan. This policy applies only to `audit_log`; proposal records and their authorization/commit provenance are retained separately and are not automatically deleted. No request bodies, document contents or credentials are added to the audit trail.
+
 ## D1 migrations
 
 Applied migration files are immutable. Add a new numbered SQL migration instead of editing an applied migration.
