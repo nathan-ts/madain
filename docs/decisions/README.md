@@ -108,4 +108,10 @@ Every authorization evaluation returns the IDs of all equally-specific path rule
 
 **Status:** Accepted
 
-The Worker deletes `audit_log` rows older than 90 days during its existing scheduled cleanup. Deletion runs in batches of up to 1,000 rows, capped at 10,000 rows per scheduled invocation to bound D1 write usage; subsequent daily runs drain any remaining backlog. The existing audit timestamp index supports cleanup. This retention policy applies only to detailed audit events. Proposal records and their authorization/commit provenance remain separate and are not automatically pruned.
+The Worker deletes `audit_log` rows older than 90 days during its existing scheduled cleanup. Deletion runs in batches of up to 1,000 rows, capped at 10,000 rows per scheduled invocation to bound D1 write usage; subsequent daily runs drain any remaining backlog. The existing audit timestamp index supports cleanup.
+
+## ADR-017 — GitHub PRs are the durable proposal archive
+
+**Status:** Accepted
+
+GitHub PR bodies and commit messages preserve complete proposal metadata and provenance. D1 stores only a compact 90-day idempotency/status index so retries and status lookups remain efficient without retaining full proposal payloads. Migration 0008 backfills existing proposal references into the compact table and clears verbose proposal rows. The scheduled cleanup expires compact index entries after 90 days; after expiry, GitHub is the source of truth and idempotency/status lookup is no longer guaranteed.
