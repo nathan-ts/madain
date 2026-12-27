@@ -10,7 +10,7 @@ Madain is an independent remote MCP gateway mediating agent access to the config
 
 1. Cloudflare Worker — HTTPS/MCP entrypoint.
 2. MCP handler — Cloudflare Agents SDK and MCP SDK.
-3. D1 — identity, path-rule and audit metadata only; no document bodies.
+3. D1 — identity, path-rule, proposal and audit metadata only; no document bodies. Audit events are retained for 90 days; proposal records are retained separately.
 4. GitHub App — installed only on the configured private content repository; short-lived installation tokens for Contents API calls.
 5. Terraform — source of truth for Cloudflare D1, Worker script, subdomain, bindings and deployment.
 6. Local state — Terraform local backend; not application data storage.
