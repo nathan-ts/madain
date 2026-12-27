@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   canAccess,
+  evaluateAccess,
   canEnumerateEntry,
   normalizeRepoPath,
 } from "../src/path-policy";
@@ -547,5 +548,45 @@ describe("canAccess", () => {
       };
       expect(canAccess(agent, "shared/notes.md", "write", [rule])).toBe(false);
     });
+  });
+});
+
+
+describe("evaluateAccess audit attribution", () => {
+  const rule = (rule_id: string, path: string, agents: string[]): PathRule => ({
+    rule_id, path, match_type: "prefix", read_agents_json: "[]",
+    read_deny_agents_json: "[]", write_agents_json: JSON.stringify(agents),
+    write_deny_agents_json: "[]", enabled: 1, reason: "test",
+  });
+
+  it("returns the exact most-specific rule that allowed a write", () => {
+    expect(evaluateAccess(agent, "shared/notes.md", "write", [
+      rule("broad", "shared", ["*"]),
+      rule("specific", "shared/notes", ["agent-a"]),
+    ])).toEqual({ allowed: true, matchedRuleIds: ["specific"] });
+  });
+
+  it("returns every equally-specific rule participating in a decision", () => {
+    expect(evaluateAccess(agent, "shared/notes.md", "write", [
+      rule("rule-b", "shared", ["agent-a"]),
+      rule("rule-a", "shared", ["agent-a"]),
+    ])).toEqual({ allowed: true, matchedRuleIds: ["rule-a", "rule-b"] });
+  });
+
+  it("attributes a most-specific deny without granting access", () => {
+    const deny: PathRule = {
+      ...rule("deny-secret", "shared/secret", ["agent-a"]),
+      write_deny_agents_json: '["agent-a"]',
+    };
+    expect(evaluateAccess(agent, "shared/secret/file.md", "write", [deny]))
+      .toEqual({ allowed: false, matchedRuleIds: ["deny-secret"] });
+  });
+
+  it("returns no rule IDs for default-deny and hard-deny decisions", () => {
+    expect(evaluateAccess(agent, "unruled/file.md", "write", []))
+      .toEqual({ allowed: false, matchedRuleIds: [] });
+    expect(evaluateAccess(agent, ".github/workflows/ci.yml", "write", [
+      rule("would-allow", ".github", ["*"]),
+    ])).toEqual({ allowed: false, matchedRuleIds: [] });
   });
 });
