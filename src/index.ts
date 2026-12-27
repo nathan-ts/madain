@@ -4,7 +4,12 @@ import { z } from "zod";
 import { authenticate } from "./auth";
 import { audit } from "./audit";
 import { getContents, getFileSha, githubRequest } from "./github";
-import { canAccess, canEnumerateEntry, evaluateAccess, normalizeRepoPath } from "./path-policy";
+import {
+  canAccess,
+  canEnumerateEntry,
+  evaluateAccess,
+  normalizeRepoPath,
+} from "./path-policy";
 import {
   validateClientSecret,
   getClientById,
@@ -417,7 +422,9 @@ function createServer(env: Env, agent: Agent) {
                   state: existing.state,
                   pr_number: existing.pr_number,
                   pr_url: existing.pr_url,
-                  authorization_rule_ids: JSON.parse(existing.authorization_rule_ids_json),
+                  authorization_rule_ids: JSON.parse(
+                    existing.authorization_rule_ids_json,
+                  ),
                   commit_sha: existing.github_commit_sha,
                   idempotent: true,
                 }),
@@ -511,7 +518,8 @@ function createServer(env: Env, agent: Agent) {
           message:
             "Propose: " + title.replace(/[\r\n]+/g, " ") +
             "\n\nAgent: " + agent.agent_id +
-            "\nAuthorization-Rule-IDs: " + JSON.stringify(authorization.matchedRuleIds) +
+            "\nAuthorization-Rule-IDs: " +
+            JSON.stringify(authorization.matchedRuleIds) +
             "\nProposal-ID: " + proposalId +
             "\nPath: " + canonical,
           content: contentB64,
