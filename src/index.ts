@@ -81,6 +81,37 @@ const GB = 1024 * 1024 * 1024;
 // for a daily/weekly cron. R2 Standard has a 10 GB free tier; Infrequent
 // Access has no free tier, so backups stay in Standard and are deleted—not
 // archived—when over the threshold.
+const AUDIT_RETENTION_DAYS = 90;
+const AUDIT_CLEANUP_BATCH_SIZE = 1000;
+const AUDIT_CLEANUP_MAX_BATCHES = 10;
+
+// Retain detailed audit events for 90 days. Process bounded batches so a
+// backlog cannot consume an unbounded share of the D1 daily write allowance.
+// The existing idx_audit_time index supports the cutoff/order lookup.
+async function cleanupAuditLog(env: Env): Promise<void> {
+  const cutoff = new Date(
+    Date.now() - AUDIT_RETENTION_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+
+  for (let batch = 0; batch < AUDIT_CLEANUP_MAX_BATCHES; batch++) {
+    const result = await env.DB.prepare(
+      `DELETE FROM audit_log
+       WHERE event_id IN (
+         SELECT event_id
+         FROM audit_log
+         WHERE created_at < ?
+         ORDER BY created_at
+         LIMIT ${AUDIT_CLEANUP_BATCH_SIZE}
+       )`,
+    )
+      .bind(cutoff)
+      .run();
+
+    if (!result.success) throw new Error("AUDIT_RETENTION_CLEANUP_FAILED");
+    if ((result.meta?.changes ?? 0) < AUDIT_CLEANUP_BATCH_SIZE) break;
+  }
+}
+
 async function cleanupBackups(env: Env, ctx: ExecutionContext): Promise<void> {
   const retentionBytes = Number(env.BACKUP_RETENTION_GB ?? 9) * GB;
   const keepCount = Math.max(0, Number(env.BACKUP_KEEP_COUNT ?? 5));
@@ -1663,6 +1694,8 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    ctx.waitUntil(cleanupBackups(env, ctx));
+    ctx.waitUntil(
+      Promise.all([cleanupBackups(env, ctx), cleanupAuditLog(env)]),
+    );
   },
 };
