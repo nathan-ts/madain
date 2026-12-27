@@ -102,3 +102,10 @@ Keep GitHub Markdown as the canonical memory store. D1 stores identities, IAM pa
 **Status:** Accepted
 
 Every authorization evaluation returns the IDs of all equally-specific path rules participating in its decision. The write workflow persists those IDs at authorization time in the D1 proposal and audit records; it does not infer them later from mutable policy. The Git commit message and PR body include the authenticated agent ID, rule IDs, proposal ID and target path. D1 also retains the GitHub commit SHA. A hard-coded deny or default deny has no granting rule ID; a denied policy evaluation may still report the matched rule IDs that participated in the deny decision. Tied rules are recorded as a sorted JSON array so deny-overrides and multi-rule decisions remain unambiguous.
+
+
+## ADR-016 — Retain detailed audit events for 90 days
+
+**Status:** Accepted
+
+The Worker deletes `audit_log` rows older than 90 days during its existing scheduled cleanup. Deletion runs in batches of up to 1,000 rows, capped at 10,000 rows per scheduled invocation to bound D1 write usage; subsequent daily runs drain any remaining backlog. The existing audit timestamp index supports cleanup. This retention policy applies only to detailed audit events. Proposal records and their authorization/commit provenance remain separate and are not automatically pruned.
