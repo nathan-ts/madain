@@ -14,18 +14,20 @@ Madain is a Cloudflare Workers-based MCP gateway for controlled access to a conf
 
 These must be configured before the Worker can authenticate agents or call GitHub.
 
-| Secret | Where stored | How to set |
-|--------|-------------|------------|
-| `AGENT_TOKEN_PEPPER` | Cloudflare Worker secret binding | `npx wrangler secret put AGENT_TOKEN_PEPPER --name madain` (pipe the value via stdin) |
-| `GITHUB_APP_ID` | Cloudflare Worker secret binding | `npx wrangler secret put GITHUB_APP_ID --name madain` |
-| `GITHUB_APP_INSTALLATION_ID` | Cloudflare Worker secret binding | `npx wrangler secret put GITHUB_APP_INSTALLATION_ID --name madain` |
-| `GITHUB_APP_PRIVATE_KEY` | Cloudflare Worker secret binding | `cat madain-sari.2026-12-12.private-key.pem \| npx wrangler secret put GITHUB_APP_PRIVATE_KEY --name madain` |
+| Secret                       | Where stored                     | How to set                                                                                                   |
+| ---------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `AGENT_TOKEN_PEPPER`         | Cloudflare Worker secret binding | `npx wrangler secret put AGENT_TOKEN_PEPPER --name madain` (pipe the value via stdin)                        |
+| `GITHUB_APP_ID`              | Cloudflare Worker secret binding | `npx wrangler secret put GITHUB_APP_ID --name madain`                                                        |
+| `GITHUB_APP_INSTALLATION_ID` | Cloudflare Worker secret binding | `npx wrangler secret put GITHUB_APP_INSTALLATION_ID --name madain`                                           |
+| `GITHUB_APP_PRIVATE_KEY`     | Cloudflare Worker secret binding | `cat madain-sari.2026-12-12.private-key.pem \| npx wrangler secret put GITHUB_APP_PRIVATE_KEY --name madain` |
 
 Local development (`gitignored`, do not commit):
+
 - `.env` — `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (R2 S3), `R2_CLOUDFLARE_API_TOKEN`, `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `AGENT_TOKEN_PEPPER`
 - `.dev.vars` — local-only development values, never production secrets
 
 GitHub Actions secrets (for CI in the madain repo):
+
 - `CLOUDFLARE_API_TOKEN` — Workers Scripts RW + D1 Edit
 - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` — R2 S3 credentials for remote Terraform state
 - `R2_CLOUDFLARE_API_TOKEN` — R2 bucket-scoped API token

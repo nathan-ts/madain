@@ -596,15 +596,22 @@ function createServer(env: Env, agent: Agent) {
         const contentB64 = btoa(unescape(encodeURIComponent(content)));
         const putBody: Record<string, unknown> = {
           message:
-            "Propose: " + title.replace(/[\r\n]+/g, " ") +
-            "\n\nAgent: " + agent.agent_id +
-            "\nRoot: " + agent.root_path +
-            "\nPath: " + canonical +
-            "\nBase-SHA: " + (baseSha ?? "new-file") +
+            "Propose: " +
+            title.replace(/[\r\n]+/g, " ") +
+            "\n\nAgent: " +
+            agent.agent_id +
+            "\nRoot: " +
+            agent.root_path +
+            "\nPath: " +
+            canonical +
+            "\nBase-SHA: " +
+            (baseSha ?? "new-file") +
             "\nAuthorization-Rule-IDs: " +
             JSON.stringify(authorization.matchedRuleIds) +
-            "\nProposal-ID: " + proposalId +
-            "\nSubmitted-At: " + now,
+            "\nProposal-ID: " +
+            proposalId +
+            "\nSubmitted-At: " +
+            now,
           content: contentB64,
           branch: newBranch,
         };
@@ -713,11 +720,7 @@ function createServer(env: Env, agent: Agent) {
         try {
           await githubRequest(
             env,
-            "/repos/" +
-              env.GITHUB_REPOSITORY +
-              "/pulls/" +
-              prNumber +
-              "/merge",
+            "/repos/" + env.GITHUB_REPOSITORY + "/pulls/" + prNumber + "/merge",
             { method: "PUT", body: JSON.stringify({ merge_method: "merge" }) },
           );
         } catch {

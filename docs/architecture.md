@@ -60,11 +60,11 @@ The merge is best-effort. If it fails, the PR stays open for manual merge and th
 
 `get_proposal_status` reads the compact D1 proposal index. It does not query GitHub, so the state never changes after the Worker finishes processing the submission. In particular, it is not updated when the PR merges. The compact status lookup is available for 90 days; after expiry, use the PR archive in GitHub.
 
-| State | Meaning |
-|-------|---------|
-| `pending` | Recorded in the compact D1 index; the Worker has not finished the GitHub calls. A proposal can remain `pending` if branch creation, the file write, or PR creation fails, because those failures return an error to the caller without a state transition. |
-| `dispatched` | **Complete.** The PR was created and the Worker attempted the direct merge. This is the terminal state for a processed proposal. It does not by itself guarantee the merge succeeded: if the merge failed, the PR is still open. Check the PR (`pr_url`) when merge certainty matters. Do not poll for a later state. The compact D1 lookup expires after 90 days. |
-| `merged`, `rejected`, `failed` | Reserved in the schema. The current Worker never sets them. |
+| State                          | Meaning                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pending`                      | Recorded in the compact D1 index; the Worker has not finished the GitHub calls. A proposal can remain `pending` if branch creation, the file write, or PR creation fails, because those failures return an error to the caller without a state transition.                                                                                                         |
+| `dispatched`                   | **Complete.** The PR was created and the Worker attempted the direct merge. This is the terminal state for a processed proposal. It does not by itself guarantee the merge succeeded: if the merge failed, the PR is still open. Check the PR (`pr_url`) when merge certainty matters. Do not poll for a later state. The compact D1 lookup expires after 90 days. |
+| `merged`, `rejected`, `failed` | Reserved in the schema. The current Worker never sets them.                                                                                                                                                                                                                                                                                                        |
 
 ## Secrets and state
 

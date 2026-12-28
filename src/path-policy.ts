@@ -58,8 +58,9 @@ export function evaluateAccess(
     return { allowed: false, matchedRuleIds: [] };
 
   // Find applicable rules (enabled, matching path).
-  const applicable = rules
-    .filter((rule) => rule.enabled === 1 && matches(rule, path));
+  const applicable = rules.filter(
+    (rule) => rule.enabled === 1 && matches(rule, path),
+  );
 
   if (applicable.length > 0) {
     // Most-specific matching rule wins (longest path). When several rules tie
@@ -72,7 +73,9 @@ export function evaluateAccess(
     for (const rule of mostSpecific) {
       denyList.push(
         ...parseAgents(
-          action === "read" ? rule.read_deny_agents_json : rule.write_deny_agents_json,
+          action === "read"
+            ? rule.read_deny_agents_json
+            : rule.write_deny_agents_json,
         ),
       );
       allowList.push(

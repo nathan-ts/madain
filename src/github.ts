@@ -153,5 +153,3 @@ export async function getFileSha(
   const data = (await response.json()) as { sha?: string };
   return data.sha ?? null;
 }
-
-
