@@ -10,7 +10,7 @@ Madain is an independent remote MCP gateway mediating agent access to the config
 
 1. Cloudflare Worker — HTTPS/MCP entrypoint.
 2. MCP handler — Cloudflare Agents SDK and MCP SDK.
-3. D1 — identity, path-rule and audit metadata only; no document bodies.
+3. D1 — identity, path-rule, audit metadata and a compact proposal idempotency/status index; no document bodies or full proposal payloads. Audit events and compact proposal index entries are retained for 90 days. GitHub PRs and commits are the durable proposal archive.
 4. GitHub App — installed only on the configured private content repository; short-lived installation tokens for Contents API calls.
 5. Terraform — source of truth for Cloudflare D1, Worker script, subdomain, bindings and deployment.
 6. Local state — Terraform local backend; not application data storage.
@@ -48,22 +48,23 @@ The current code implements identity authentication, `whoami`, `memory_read`, `m
 `propose_memory_update` is the only write path. There is no direct commit tool and no human review step. For an accepted proposal the Worker, acting through the GitHub App installation token:
 
 1. Validates identity, `memory:write` scope, path policy, and content (including the Worker-side secret-pattern pre-check) before any GitHub call.
-2. Records the proposal in D1 as `pending`, with an idempotency key derived from agent, path, and content. A repeat submission with the same key returns the existing proposal instead of writing again.
-3. Creates a branch from the default branch head (POST /git/refs), writes the file on it (PUT /contents/{path}), and opens a pull request (POST /pulls). The PR is the audit trail: agent, root, path, and base SHA are recorded in its body.
-4. Merges the PR directly (PUT /pulls/{number}/merge). GitHub's auto-merge endpoint is not used, because `allow_auto_merge` cannot be toggled through the REST API.
-5. Marks the proposal `dispatched` with the PR number and URL, and returns that state to the caller.
+2. Records a compact D1 entry as `pending`, containing the proposal ID, agent ID, idempotency key, authorization rule IDs and timestamps. The idempotency key is derived from agent, path and content. A repeat submission within the 90-day index window returns the existing proposal instead of writing again.
+3. Persists the matched authorization rule IDs with the pending proposal. The evaluator returns all equally-specific rule IDs that participated in the allow decision; hard denies and default denies return no granting rule IDs. These IDs are captured at decision time, not reconstructed from mutable policy later.
+4. Creates a branch from the default branch head (POST /git/refs), writes the file on it (PUT /contents/{path}), and opens a pull request (POST /pulls). The commit message records the agent ID, root, target path, base SHA, authorization rule IDs, proposal ID and submission time. The PR body contains the complete structured proposal metadata: proposal ID, submission time, agent/root, title, summary, target path, base SHA, authorization rule IDs and commit SHA. GitHub PR/commit history is the durable archive; D1 stores only compact lookup metadata.
+5. Merges the PR directly (PUT /pulls/{number}/merge). GitHub's auto-merge endpoint is not used, because `allow_auto_merge` cannot be toggled through the REST API.
+6. Marks the compact D1 entry `dispatched` with the PR number, URL and commit SHA, and returns that state to the caller. The compact entry expires after 90 days; the PR and commit history remain in GitHub.
 
 The merge is best-effort. If it fails, the PR stays open for manual merge and the proposal still records `dispatched`. No GitHub Actions workflow is dispatched at any point.
 
 ## Proposal states
 
-`get_proposal_status` reads the D1 `proposals` record. It does not query GitHub, so the state never changes after the Worker finishes processing the submission. In particular, it is not updated when the PR merges.
+`get_proposal_status` reads the compact D1 proposal index. It does not query GitHub, so the state never changes after the Worker finishes processing the submission. In particular, it is not updated when the PR merges. The compact status lookup is available for 90 days; after expiry, use the PR archive in GitHub.
 
-| State | Meaning |
-|-------|---------|
-| `pending` | Recorded in D1; the Worker has not finished the GitHub calls. A proposal can remain `pending` if branch creation, the file write, or PR creation fails, because those failures return an error to the caller without a state transition. |
-| `dispatched` | **Complete.** The PR was created and the Worker attempted the direct merge. This is the terminal state for a processed proposal. It does not by itself guarantee the merge succeeded: if the merge failed, the PR is still open. Check the PR (`pr_url`) when merge certainty matters. Do not poll for a later state. |
-| `merged`, `rejected`, `failed` | Reserved in the schema. The current Worker never sets them. |
+| State                          | Meaning                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pending`                      | Recorded in the compact D1 index; the Worker has not finished the GitHub calls. A proposal can remain `pending` if branch creation, the file write, or PR creation fails, because those failures return an error to the caller without a state transition.                                                                                                         |
+| `dispatched`                   | **Complete.** The PR was created and the Worker attempted the direct merge. This is the terminal state for a processed proposal. It does not by itself guarantee the merge succeeded: if the merge failed, the PR is still open. Check the PR (`pr_url`) when merge certainty matters. Do not poll for a later state. The compact D1 lookup expires after 90 days. |
+| `merged`, `rejected`, `failed` | Reserved in the schema. The current Worker never sets them.                                                                                                                                                                                                                                                                                                        |
 
 ## Secrets and state
 

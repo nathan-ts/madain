@@ -10,6 +10,12 @@ The Cloudflare Worker handles all proposal validation directly via GitHub REST A
 
 An accepted `propose_memory_update` creates a branch, writes the file, opens a PR, and merges it directly (PUT /pulls/{number}/merge), all in the Worker. The D1 proposal record ends in state `dispatched`, which means processing is complete. The state is not updated on merge, and a failed merge leaves the PR open with the state still `dispatched`. When investigating a write, check the PR linked from the proposal record (`pr_url`) rather than expecting a `merged` state. A proposal stuck in `pending` means the GitHub calls did not finish; check the audit log for the failure code. Full definitions are in [Architecture](architecture.md#proposal-states).
 
+## D1 retention
+
+The scheduled Worker cleanup retains detailed `audit_log` events and compact `proposal_dedup` entries for 90 days. Each cleanup processes batches of at most 1,000 rows, capped at 10 batches (10,000 rows) per daily run; later runs continue draining any backlog. The audit cleanup uses `idx_audit_time`; proposal-index cleanup uses `idx_proposal_dedup_created_at`.
+
+Full proposal metadata is archived in the GitHub PR body and commit message, not retained in D1. Migration `0008_compact_proposal_index.sql` copies existing proposal IDs, idempotency keys, statuses, authorization rule IDs, commit SHAs and PR references into `proposal_dedup`. It removes verbose legacy rows only when a PR number and URL exist; rows without a PR are retained because their full metadata has no GitHub archive yet. New submissions write only to `proposal_dedup`. `get_proposal_status` and idempotent retry lookup work while that compact entry exists; after 90 days, use the GitHub PR as the durable record. A retry after expiry can create a new PR for the same content. No request bodies, document contents or credentials are added to the audit trail.
+
 ## D1 migrations
 
 Applied migration files are immutable. Add a new numbered SQL migration instead of editing an applied migration.

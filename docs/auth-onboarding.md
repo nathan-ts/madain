@@ -95,7 +95,7 @@ Responses:
   "pending_id": "onb_<...>",
   "agent_id": "muse",
   "root_path": "muse",
-  "scopes": ["memory:read","memory:write"],
+  "scopes": ["memory:read", "memory:write"],
   "status": "approved",
   "bearer_token": "mat_<...>",
   "client_id": "mc_<...>",
@@ -138,6 +138,7 @@ The Worker validates the token against `AGENT_TOKEN_PEPPER` and resolves Muse's 
 Muse can also use the full OAuth flow:
 
 1. **Authorize** — redirect the resource owner to:
+
    ```
    GET https://madain.<subdomain>.workers.dev/oauth/authorize
      ?client_id=mc_<...>
@@ -150,6 +151,7 @@ Muse can also use the full OAuth flow:
    ```
 
 2. **Exchange code** — after approval, exchange the authorization code:
+
    ```
    POST https://madain.<subdomain>.workers.dev/oauth/token
    Content-Type: application/json
@@ -170,13 +172,13 @@ PKCE `S256` is mandatory. Refresh tokens are supported (`grant_type: refresh_tok
 
 ## Step 5 — MCP capabilities Muse can access
 
-| Tool | Description | Scope required |
-|------|-------------|----------------|
-| `whoami` | Return authenticated agent identity and root path | none |
-| `memory_read` | Read one text file from the private repo | `memory:read` |
-| `memory_list` | List directory entries (protected descendants hidden) | `memory:read` |
+| Tool                    | Description                                             | Scope required |
+| ----------------------- | ------------------------------------------------------- | -------------- |
+| `whoami`                | Return authenticated agent identity and root path       | none           |
+| `memory_read`           | Read one text file from the private repo                | `memory:read`  |
+| `memory_list`           | List directory entries (protected descendants hidden)   | `memory:read`  |
 | `propose_memory_update` | Write a memory file via a PR the Worker merges directly | `memory:write` |
-| `get_proposal_status` | Return the D1 record for a submitted proposal | none |
+| `get_proposal_status`   | Return the D1 record for a submitted proposal           | none           |
 
 A proposal returned with state `dispatched` is complete: the PR was created and the Worker attempted the direct merge. The state is not updated when the PR merges, and a failed merge leaves the PR open with the state still `dispatched`, so check `pr_url` if merge certainty matters. See [Architecture](architecture.md#proposal-states).
 
@@ -196,9 +198,9 @@ The path-policy evaluator fails closed for paths without an applicable grant. Li
 
 ## Troubleshooting
 
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| `401 Unauthorized` on `/mcp` | Missing/invalid bearer token | Re-poll `/onboard/status` to recover credentials, or re-onboard |
-| `404` on `/onboard/status` | Wrong `pending_id` | Use the `pending_id` returned by `/onboard` |
-| Credentials not returned | Not yet approved | Wait for owner approval, then poll again |
-| `Access denied.` on a path | Path policy denies | Check whether a protected D1 path rule applies; ask the owner to review the path policy |
+| Symptom                      | Cause                        | Fix                                                                                     |
+| ---------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
+| `401 Unauthorized` on `/mcp` | Missing/invalid bearer token | Re-poll `/onboard/status` to recover credentials, or re-onboard                         |
+| `404` on `/onboard/status`   | Wrong `pending_id`           | Use the `pending_id` returned by `/onboard`                                             |
+| Credentials not returned     | Not yet approved             | Wait for owner approval, then poll again                                                |
+| `Access denied.` on a path   | Path policy denies           | Check whether a protected D1 path rule applies; ask the owner to review the path policy |

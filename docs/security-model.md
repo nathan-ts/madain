@@ -20,7 +20,7 @@ The initial scaffold has no safe token enrollment, rotation or administrative re
 - Writes are limited to its own root and `shared/**`.
 - Dynamic client registration is disabled and authorization codes require PKCE (S256). The authorize endpoint still has no owner consent step — put it behind owner authentication (e.g. Cloudflare Access) before enrolling new clients.
 - The configured D1 IAM baseline grants authenticated agents repository-wide read access. Path rules restrict sensitive namespaces. This is a policy configuration baseline; the evaluator itself fails closed when no applicable rule grants access or policy data is invalid.
-- Enabled D1 path rules are IAM-style: separate read/write allow and deny lists; most-specific match wins and deny overrides allow. Empty or unmatched policy does not grant access.
+- Enabled D1 path rules are IAM-style: separate read/write allow and deny lists; most-specific match wins and deny overrides allow. Empty or unmatched policy does not grant access. Authorization evaluation returns the IDs of all equally-specific rules participating in the decision; write attribution is captured at decision time, never reconstructed from later policy state.
 - Policy is loaded from D1 for each operation; unavailable or malformed policy fails closed.
 - Enumeration tools must filter before responding. Never expose unauthorized names, paths, snippets, hashes or counts.
 
@@ -38,7 +38,7 @@ GitHub App credentials and the agent-token pepper are **not** passed through Ter
 
 ## Auditing
 
-Record agent, action, canonical path, outcome, timestamp, result code and commit SHA when applicable. Never record document bodies, bearer tokens, installation tokens, private keys or request headers.
+Record agent, action, canonical path, outcome, timestamp, result code, matched authorization rule IDs and commit SHA when applicable. The PR body is the durable proposal archive and contains the complete structured metadata (proposal ID, submission time, agent/root, title, summary, path, base SHA, authorization rule IDs and commit SHA). The commit message independently records agent/root, path, base SHA, rule IDs, proposal ID and submission time. D1 stores only a compact idempotency/status index (proposal ID, agent ID, idempotency key, rule IDs, commit SHA, PR reference, state and timestamps), retained for 90 days. After expiry, the PR and commit history remain the source of truth; idempotent retry protection and `get_proposal_status` lookup no longer apply. Never record document bodies, bearer tokens, installation tokens, private keys or request headers in D1 audit or proposal metadata.
 
 ## Limitations
 

@@ -41,18 +41,26 @@ function agentInList(agentId: string, list: string[]): boolean {
   return list.includes("*") || list.includes(agentId);
 }
 
-export function canAccess(
+export interface AccessDecision {
+  allowed: boolean;
+  /** All equally-specific rules participating in the decision, sorted for stable audit output. */
+  matchedRuleIds: string[];
+}
+
+export function evaluateAccess(
   agent: Agent,
   path: string,
   action: "read" | "write",
   rules: PathRule[],
-): boolean {
+): AccessDecision {
   // Deny writes to .github/** under every root regardless of policy.
-  if (action === "write" && path.split("/").includes(".github")) return false;
+  if (action === "write" && path.split("/").includes(".github"))
+    return { allowed: false, matchedRuleIds: [] };
 
   // Find applicable rules (enabled, matching path).
-  const applicable = rules
-    .filter((rule) => rule.enabled === 1 && matches(rule, path));
+  const applicable = rules.filter(
+    (rule) => rule.enabled === 1 && matches(rule, path),
+  );
 
   if (applicable.length > 0) {
     // Most-specific matching rule wins (longest path). When several rules tie
@@ -65,7 +73,9 @@ export function canAccess(
     for (const rule of mostSpecific) {
       denyList.push(
         ...parseAgents(
-          action === "read" ? rule.read_deny_agents_json : rule.write_deny_agents_json,
+          action === "read"
+            ? rule.read_deny_agents_json
+            : rule.write_deny_agents_json,
         ),
       );
       allowList.push(
@@ -75,18 +85,31 @@ export function canAccess(
       );
     }
 
+    const matchedRuleIds = mostSpecific.map((rule) => rule.rule_id).sort();
+
     // Deny list overrules allow list (IAM semantics).
-    if (agentInList(agent.agent_id, denyList)) return false;
+    if (agentInList(agent.agent_id, denyList))
+      return { allowed: false, matchedRuleIds };
 
     // Explicit allow list.
-    if (agentInList(agent.agent_id, allowList)) return true;
+    if (agentInList(agent.agent_id, allowList))
+      return { allowed: true, matchedRuleIds };
 
     // Agent not in allow or deny list of the most-specific rules → deny.
-    return false;
+    return { allowed: false, matchedRuleIds };
   }
 
   // No rules match → default deny. All access must be explicitly granted via D1 rules.
-  return false;
+  return { allowed: false, matchedRuleIds: [] };
+}
+
+export function canAccess(
+  agent: Agent,
+  path: string,
+  action: "read" | "write",
+  rules: PathRule[],
+): boolean {
+  return evaluateAccess(agent, path, action, rules).allowed;
 }
 
 // Hide a directory if it contains any protected descendant the caller cannot read.

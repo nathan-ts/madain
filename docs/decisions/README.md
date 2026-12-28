@@ -89,9 +89,26 @@ The D1 proposal record moves `pending` → `dispatched` and never transitions ag
 
 Terraform validation, npm installation, type-check, tests, build and live integration tests must be run before production deployment.
 
-
 ## ADR-014 — Predictable D1 IAM baseline and memory roadmap
 
 **Status:** Accepted (2026-12-23)
 
 Keep GitHub Markdown as the canonical memory store. D1 stores identities, IAM path rules, audit/proposal metadata, and (planned) a searchable full-text index. The configured access baseline grants repository-wide read access to authenticated agents while path rules restrict sensitive namespaces; writes remain limited to each agent's own root and `shared/**`, subject to policy. The immediate roadmap prioritizes standardized memory organization, then a D1-backed full-text search index. Better ranking follows the text index. Semantic/vector and graph retrieval are stretch projects. A higher-level `memory_save` tool and role-based consolidation permissions are future evolutions, not current requirements; direct administrator repository access is sufficient for now.
+
+## ADR-015 — Capture authorization provenance in proposal commits and metadata
+
+**Status:** Accepted
+
+Every authorization evaluation returns the IDs of all equally-specific path rules participating in its decision. The write workflow persists those IDs at authorization time in the D1 proposal and audit records; it does not infer them later from mutable policy. The Git commit message and PR body include the authenticated agent ID, rule IDs, proposal ID and target path. D1 also retains the GitHub commit SHA. A hard-coded deny or default deny has no granting rule ID; a denied policy evaluation may still report the matched rule IDs that participated in the deny decision. Tied rules are recorded as a sorted JSON array so deny-overrides and multi-rule decisions remain unambiguous.
+
+## ADR-016 — Retain detailed audit events for 90 days
+
+**Status:** Accepted
+
+The Worker deletes `audit_log` rows older than 90 days during its existing scheduled cleanup. Deletion runs in batches of up to 1,000 rows, capped at 10,000 rows per scheduled invocation to bound D1 write usage; subsequent daily runs drain any remaining backlog. The existing audit timestamp index supports cleanup.
+
+## ADR-017 — GitHub PRs are the durable proposal archive
+
+**Status:** Accepted
+
+GitHub PR bodies and commit messages preserve complete proposal metadata and provenance. D1 stores only a compact 90-day idempotency/status index so retries and status lookups remain efficient without retaining full proposal payloads. Migration 0008 backfills existing proposal references into the compact table and removes verbose legacy rows only when a corresponding PR archive exists; unresolved legacy rows without a PR remain intact. The scheduled cleanup expires compact index entries after 90 days; after expiry, GitHub is the source of truth and idempotency/status lookup is no longer guaranteed.
