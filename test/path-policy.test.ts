@@ -139,11 +139,11 @@ describe("canAccess write boundaries", () => {
         rule_id: "broad",
         path: "shared",
         match_type: "prefix",
-      read_agents_json: '["agent-w"]',
-      read_deny_agents_json: "[]",
-      write_agents_json: '["agent-w"]',
-      write_deny_agents_json: "[]",
-      enabled: 1,
+        read_agents_json: '["agent-w"]',
+        read_deny_agents_json: "[]",
+        write_agents_json: '["agent-w"]',
+        write_deny_agents_json: "[]",
+        enabled: 1,
         reason: "",
       },
       {
@@ -248,9 +248,9 @@ describe("canEnumerateEntry protected-descendant hiding", () => {
       enabled: 1,
       reason: "grant-read-root",
     };
-    expect(canEnumerateEntry(readAgent, "agent-r/notes.md", "file", [rule])).toBe(
-      true,
-    );
+    expect(
+      canEnumerateEntry(readAgent, "agent-r/notes.md", "file", [rule]),
+    ).toBe(true);
   });
 });
 
@@ -465,9 +465,7 @@ describe("canAccess", () => {
         enabled: 1,
         reason: "grant-write",
       };
-      expect(canAccess(agent, "agent-a/notes.md", "write", [rule])).toBe(
-        true,
-      );
+      expect(canAccess(agent, "agent-a/notes.md", "write", [rule])).toBe(true);
     });
 
     it("allow list grants write to shared", () => {
@@ -552,11 +550,7 @@ describe("canAccess", () => {
 });
 
 describe("evaluateAccess audit attribution", () => {
-  const rule = (
-    rule_id: string,
-    path: string,
-    agents: string[],
-  ): PathRule => ({
+  const rule = (rule_id: string, path: string, agents: string[]): PathRule => ({
     rule_id,
     path,
     match_type: "prefix",
@@ -570,7 +564,7 @@ describe("evaluateAccess audit attribution", () => {
 
   it("returns the exact most-specific rule that allowed a write", () => {
     expect(
-      evaluateAccess(agent, "shared/notes.md", "write", [
+      evaluateAccess(agent, "shared/notes/extra.md", "write", [
         rule("broad", "shared", ["*"]),
         rule("specific", "shared/notes", ["agent-a"]),
       ]),
@@ -597,11 +591,14 @@ describe("evaluateAccess audit attribution", () => {
   });
 
   it("returns no rule IDs for default-deny and hard-deny decisions", () => {
+    expect(evaluateAccess(agent, "unruled/file.md", "write", [])).toEqual({
+      allowed: false,
+      matchedRuleIds: [],
+    });
     expect(
-      evaluateAccess(agent, "unruled/file.md", "write", []),
+      evaluateAccess(agent, ".github/workflows/ci.yml", "write", [
+        rule("would-allow", ".github", ["*"]),
+      ]),
     ).toEqual({ allowed: false, matchedRuleIds: [] });
-    expect(evaluateAccess(agent, ".github/workflows/ci.yml", "write", [
-      rule("would-allow", ".github", ["*"]),
-    ])).toEqual({ allowed: false, matchedRuleIds: [] });
   });
 });
