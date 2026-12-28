@@ -123,6 +123,97 @@ The following is the prioritized memory-system roadmap, not a claim that these f
 4. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
 5. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
 
+### Additional outstanding work identified during roadmap reconciliation
+
+The items below supplement the immediate roadmap. They are generic product and engineering work for the public Madain project, not statements about the configuration, security posture, or remediation status of any particular deployment. Where an item concerns an earlier review concern, first inspect the current implementation and tests; do not assume the defect remains present.
+
+#### A. Reconcile historical phase checklists with the current implementation
+
+- [ ] Review the unchecked items in Phases 0–4 against current source, tests, workflows, ADRs, and product behavior.
+- [ ] Mark each item as completed with evidence, superseded with a replacement reference, still applicable, or explicitly deferred.
+- [ ] Remove or archive obsolete proposal-workflow/Actions-dispatch tasks: the current write path uses direct GitHub REST calls and Worker-decided PR merging, not workflow dispatch.
+- [ ] Separate fresh-deployment reproduction instructions from ongoing product backlog. Do not present historical provisioning steps as current implementation blockers.
+- [ ] Reconcile status wording across this plan, README, architecture, security model, operations guide, onboarding guide, and ADRs. In particular, keep OAuth enrollment status, read-policy behavior, proposal lifecycle semantics, GitHub merge behavior, and Terraform state/deployment descriptions consistent.
+- [ ] Keep this file as the single public product roadmap. Other documents should link here rather than maintain competing feature TODO lists.
+
+#### B. Proposal-write reliability and lifecycle verification
+
+The proposal audit/archive work is implemented, but these correctness properties should have explicit evidence in tests and documentation before being treated as closed:
+
+- [ ] Verify concurrent submissions with the same idempotency key cannot create duplicate or inconsistent proposals; use database-level atomicity/uniqueness where required and add a concurrency test.
+- [ ] Verify failure recovery for records left in `pending` when branch creation, file writing, or PR creation fails. Define safe retry, reconciliation, and stale-record handling without blindly repeating a partially completed write.
+- [ ] Verify the meaning of terminal `dispatched` remains unambiguous: processing is complete, but merge success must be checked on the GitHub PR. Ensure clients and docs do not imply that D1 status confirms a merge.
+- [ ] Verify the 90-day detailed-audit and compact-idempotency/status retention behavior, including boundary conditions, bounded cleanup, and retry behavior after expiry.
+- [ ] Verify legacy proposal migration/backfill preserves records that lack a corresponding GitHub PR archive; test against a disposable, sanitized production-like D1 fixture.
+- [ ] Verify proposal PR bodies and commit messages retain the required provenance and proposal metadata, while D1 audit/index records never store document bodies, credentials, or tokens.
+- [ ] Record test evidence and any accepted limitations in the relevant ADR or operations documentation. Do not mark these items complete solely because the feature was merged.
+
+#### C. Standardized canonical memory organization
+
+- [ ] Define a stable repository taxonomy for agent-owned, shared, and system-level memory, with clear ownership and write boundaries.
+- [ ] Define document types and lightweight frontmatter/metadata conventions (for example: purpose, scope, status, last-reviewed date, canonical relationships, and relevant tags) only where they improve retrieval.
+- [ ] Specify naming, folder-index, cross-link, and canonical-document conventions; avoid duplicating the same authoritative fact across multiple files.
+- [ ] Define precedence rules for repository instructions, agent memory, shared memory, project memory, and historical records.
+- [ ] Provide concise templates and examples for durable memory, plans, progress, decisions, and task tracking.
+- [ ] Define a migration approach for existing repositories: inventory, classify, deduplicate, preserve provenance, move in reviewable batches, and verify links/references.
+- [ ] Add lightweight automated validation for taxonomy, required metadata, broken internal links, duplicate/canonical conflicts, and forbidden sensitive content. Validation must not silently rewrite or delete memory.
+- [ ] Keep repository-specific taxonomy and agent instructions in the private memory repository; this public plan should specify generic Madain capabilities and conventions only.
+
+#### D. Stage 1 full-text index and `memory_search` acceptance criteria
+
+- [ ] Define the indexed document model and supported Markdown fields (path, title, headings, body-derived terms, tags/metadata, source revision, and update timestamp as appropriate).
+- [ ] Keep GitHub Markdown canonical. D1 is a disposable/rebuildable search index, not a second authoritative document store.
+- [ ] Define index synchronization for all relevant change paths: Madain writes, direct GitHub edits, file creation, updates, renames, and deletions. Include retryable failure handling and periodic reconciliation/rebuild.
+- [ ] Make indexing idempotent and revision-aware so older events cannot overwrite a newer indexed revision.
+- [ ] Enforce path authorization before returning any result or exposing paths, snippets, counts, hashes, or other metadata. Search must not leak protected content through ranking, snippets, facets, or aggregate counts.
+- [ ] Define bounded query size, result count, execution cost, and D1 row-read/write behavior suitable for the intended Cloudflare plan.
+- [ ] Define behavior for stale, missing, partially indexed, or unavailable index data; fail safely and document when results may be incomplete.
+- [ ] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild.
+- [ ] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking.
+- [ ] Document index schema migrations, rebuild procedure, operational monitoring, and recovery.
+
+#### E. Stage 2 relevance ranking and retrieval evaluation
+
+- [ ] Evaluate the baseline full-text index before adding ranking complexity.
+- [ ] Compare lexical relevance, title/path/heading/tag boosts, exact phrase behavior, and recency as a tie-breaker; document the selected ranking policy.
+- [ ] Maintain a small versioned evaluation corpus with expected relevant documents and regression tests.
+- [ ] Measure quality and resource use across realistic repository sizes; avoid ranking changes based only on anecdotal queries.
+- [ ] Keep semantic/vector and graph retrieval out of Stage 1/2 acceptance criteria; they remain stretch projects.
+
+#### F. IAM policy predictability and authorization assurance
+
+- [ ] Document a compact, deterministic policy model covering baseline grants, protected namespaces, own-root writes, shared writes, most-specific matching, deny precedence, and fail-closed behavior.
+- [ ] Minimize routine manual ACL maintenance without introducing per-agent role/ACL lists as a prerequisite.
+- [ ] Add policy fixtures and tests for overlapping/equal-specificity rules, conflicting allow/deny rules, missing or malformed policy, and policy-service/database failures.
+- [ ] Verify every operation that reads, lists, searches, or writes checks policy before accessing or disclosing GitHub data.
+- [ ] Verify audit attribution records the rule IDs that actually participated in the authorization decision, captured at decision time.
+- [ ] Keep live identities and ACL entries private runtime state; never commit real deployment policy or client records to this public repository.
+
+#### G. Operational resilience and maintainability
+
+- [ ] Define and test per-client quotas/rate limits and bounded request/resource limits.
+- [ ] Define actionable alerts or operator-visible diagnostics for authentication failures, policy denials, D1 failures, indexing lag/failure, proposal failures, and PRs left open after a failed direct merge.
+- [ ] Review logs for useful operational evidence without document bodies, credentials, tokens, private keys, or unauthorized path metadata.
+- [ ] Document and test OAuth client/agent enrollment, rotation, revocation, and recovery procedures; verify revocation takes effect promptly.
+- [ ] Test D1 backup/export and restore for identities, policy, audit records, and proposal index data, with explicit handling for data that is intentionally expired.
+- [ ] Document Terraform state backup/recovery and Worker secret rotation. Keep secrets out of source, plans, and state.
+- [ ] Add operational checks for scheduled cleanup execution, backlog size, bounded batch behavior, and retention failures.
+- [ ] Keep deployment, credential rotation, production migration, and policy mutation behind explicit operator approval; CI validation must not silently deploy or mutate production.
+
+#### H. Memory maintenance and consolidation workflow boundaries
+
+Memory cleanup and cross-agent reconciliation are broader memory-repository responsibilities, not reasons to make Madain a privileged autonomous editor by default.
+
+- [ ] Define a safe, reviewable maintenance workflow for stale-memory detection, duplicate/canonical-conflict detection, broken-link checks, and compaction candidates.
+- [ ] Preserve provenance and history for consolidations; generate proposed changes that can be inspected and reverted rather than silently deleting or rewriting source memory.
+- [ ] Define cross-agent sync/reconciliation semantics: ownership, conflict detection, hash/read-back verification, retry behavior, and a ledger that advances only after the canonical GitHub change is verified.
+- [ ] Keep agent-specific memory policy, sync schedules, and repository-specific cleanup queues in the relevant private agent-memory repository, not in this public Madain repository.
+- [ ] Revisit a dedicated consolidation agent or broader write capability only if a concrete recurring workflow requires it; retain least-privilege path authorization.
+
+#### Roadmap completion rule
+
+A roadmap item is complete only when its implementation (where applicable), tests, documentation, and verification evidence are present. A merged PR or a successful build alone does not prove operational readiness. For work that is intentionally private deployment configuration, record the evidence in the private deployment/agent-memory repository rather than this public repository.
+
 ### Stretch projects (not immediate plan steps)
 
 - **Stage 3 — semantic/vector retrieval** and **Stage 4 — graph/relationship-aware memory** are stretch projects. Revisit only after the text index and relevance ranking have proven useful.
