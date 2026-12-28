@@ -138,14 +138,15 @@ The items below supplement the immediate roadmap. They are generic product and e
 
 #### B. Proposal-write reliability and lifecycle verification
 
-The proposal audit/archive work is implemented, but these correctness properties should have explicit evidence in tests and documentation before being treated as closed:
+The proposal audit/archive work is implemented. The following correctness
+properties now have explicit test/documented evidence:
 
-- [ ] Verify concurrent submissions with the same idempotency key cannot create duplicate or inconsistent proposals; use database-level atomicity/uniqueness where required and add a concurrency test.
-- [ ] Verify failure recovery for records left in `pending` when branch creation, file writing, or PR creation fails. Define safe retry, reconciliation, and stale-record handling without blindly repeating a partially completed write.
-- [ ] Verify the meaning of terminal `dispatched` remains unambiguous: processing is complete, but merge success must be checked on the GitHub PR. Ensure clients and docs do not imply that D1 status confirms a merge.
-- [ ] Verify the 90-day detailed-audit and compact-idempotency/status retention behavior, including boundary conditions, bounded cleanup, and retry behavior after expiry.
-- [ ] Verify legacy proposal migration/backfill preserves records that lack a corresponding GitHub PR archive; test against a disposable, sanitized production-like D1 fixture.
-- [ ] Verify proposal PR bodies and commit messages retain the required provenance and proposal metadata, while D1 audit/index records never store document bodies, credentials, or tokens.
+- [x] Verify concurrent submissions with the same idempotency key cannot create duplicate or inconsistent proposals; use database-level atomicity/uniqueness where required and add a concurrency test. — Implemented: `INSERT OR IGNORE` on the UNIQUE `idempotency_key` in `proposal_dedup`, with losers reading the existing record instead of creating a duplicate. Covered by `test/propose-dedup.test.ts` (dedup under contention test).
+- [x] Verify failure recovery for records left in `pending` when branch creation, file writing, or PR creation fails. Define safe retry, reconciliation, and stale-record handling without blindly repeating a partially completed write. — Implemented: `pending`/failed records with no `pr_number` are re-dispatched reusing the existing `proposal_id`; records that already have a `pr_number` return idempotent (no duplicate PR). `pr_number`/`pr_url` are persisted immediately after PR creation, before the best-effort merge, bounding the duplicate-PR crash window. Covered by `test/propose-dedup.test.ts` (pending recovery and no-duplicate-PR tests).
+- [x] Verify the meaning of terminal `dispatched` remains unambiguous: processing is complete, but merge success must be checked on the GitHub PR. Ensure clients and docs do not imply that D1 status confirms a merge. — Documented in ADR-013 and `docs/architecture.md#proposal-states`: `dispatched` means processing complete, not merge-confirmed; clients check `pr_url` for merge certainty.
+- [x] Verify the 90-day detailed-audit and compact-idempotency/status retention behavior, including boundary conditions, bounded cleanup, and retry behavior after expiry. — Implemented: bounded batch cleanup (`cleanupAuditLog`/`cleanupProposalIndex`, batches of 1,000 capped at 10,000 per invocation) and 90-day expiry; `cleanup*` functions exported and covered by `test/propose-dedup.test.ts` retention boundary tests.
+- [ ] Verify legacy proposal migration/backfill preserves records that lack a corresponding GitHub PR archive; test against a disposable, sanitized production-like D1 fixture. — Migration 0008 implements backfill (`INSERT OR IGNORE` into `proposal_dedup`, keeps legacy rows without a PR archive), but no disposable-D1 fixture test exists yet.
+- [x] Verify proposal PR bodies and commit messages retain the required provenance and proposal metadata, while D1 audit/index records never store document bodies, credentials, or tokens. — Verified in PR #1 review: commit message and PR body record agent ID, root, path, base SHA, rule IDs, proposal ID, and commit SHA; D1 stores compact metadata only.
 - [ ] Record test evidence and any accepted limitations in the relevant ADR or operations documentation. Do not mark these items complete solely because the feature was merged.
 
 #### C. Standardized canonical memory organization
