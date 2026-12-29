@@ -714,40 +714,64 @@ export function buildSearchTerms(title: string, content: string): string {
 }
 
 // Best-effort index sync: never fail a proposal because indexing failed.
-// Idempotent and revision-aware: the row is overwritten only when the new
-// indexed revision's updated_at is newer than the stored one, so an older
-// event never overwrites a newer indexed revision. updated_at is set to the
-// index-operation time, so ordering is by wall-clock time, not by the opaque
-// revision SHA.
+//
+// Revision ordering uses the index-operation time (`synced_at`), not the
+// source document's `updated_at`. Source timestamps are unreliable for
+// ordering: Git SHAs are not chronologically ordered, and a rewritten
+// document may carry an older or equal `updated_at`. `synced_at` is set to
+// the actual time this indexing operation ran, so a newer operation always
+// wins over an older one regardless of source timestamps.
+//
+// - Same revision, repeated event: idempotent (content unchanged, synced_at
+//   advances only if the operation is newer than the stored one).
+// - New revision with older/equal source `updated_at`: replaces the stored
+//   revision because its `synced_at` is newer.
+// - Stale event after a newer revision: rejected, does not overwrite.
+// - Concurrent operations: D1 serializes writes; the last operation with the
+//   greatest `synced_at` wins.
+//
+// `search_index_sync.synced_at` is advanced only when this operation actually
+// modified an index row, so a stale/rejected operation never advances it.
 export async function indexDocument(
   env: Env,
   path: string,
   content: string,
   revision: string,
   updatedAt: string,
+  syncedAt?: string,
 ): Promise<void> {
   try {
     const title = extractTitle(content) || path.split("/").pop() || path;
     const bodyText = buildSearchTerms(title, content);
-    const syncedAt = new Date().toISOString();
-    await env.DB.prepare(
-      `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at)
-       VALUES (?, ?, ?, [], ?, ?)
+    // syncedAt is the actual index-operation time. It is distinct from the
+    // source document's updatedAt and is used for all ordering decisions.
+    // Defaults to the current time; callers may inject a value for testing.
+    const syncTime = syncedAt ?? new Date().toISOString();
+    const indexResult = await env.DB.prepare(
+      `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+       VALUES (?, ?, ?, [], ?, ?, ?)
        ON CONFLICT(path) DO UPDATE SET
          title = excluded.title,
          body_text = excluded.body_text,
          revision = excluded.revision,
-         updated_at = excluded.updated_at
-       WHERE excluded.updated_at > search_index.updated_at`,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at
+       WHERE excluded.synced_at > search_index.synced_at`,
     )
-      .bind(path, title, bodyText, revision, updatedAt)
+      .bind(path, title, bodyText, revision, updatedAt, syncTime)
       .run();
-    await env.DB.prepare(
-      `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at`,
-    )
-      .bind(syncedAt)
-      .run();
+    // Only advance global sync status when this operation actually modified
+    // an index row. A stale or rejected operation must not advance it.
+    const changes = indexResult.meta?.changes ?? 0;
+    if (changes > 0) {
+      await env.DB.prepare(
+        `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
+         WHERE excluded.synced_at > search_index_sync.synced_at`,
+      )
+        .bind(syncTime)
+        .run();
+    }
   } catch {
     // Index sync is best-effort.
   }
@@ -1047,31 +1071,62 @@ export async function searchIndex(
   try {
     const rules = await loadRules(env);
     const terms = q.split(/\s+/).filter(Boolean);
-    // Fetch ALL matching candidates ordered by recency, then filter each by
-    // path policy and take the first resultLimit. Scanning every candidate
-    // (rather than a capped prefix) guarantees that an accessible result
-    // cannot be crowded out by a large number of inaccessible matches ahead
-    // of it. The index is metadata-only (path, title, updated_at), so a full
-    // candidate scan is bounded and cheap.
-    let sql = `SELECT path, title, updated_at FROM search_index`;
+
+    // Path authorization cannot be fully expressed in SQL (prefix matching,
+    // deny lists, wildcard agents), so candidates are retrieved from the
+    // index and filtered in code. Retrieval is paginated with a hard
+    // candidate budget to bound DB work. Scanning continues across pages
+    // until enough authorized results are found or the budget is exhausted;
+    // results are never silently truncated as though exhaustive.
+    const PAGE_SIZE = 100;
+    const MAX_CANDIDATES = 1000;
+    const RESULT_LIMIT = 50;
+
+    let baseSql = `SELECT path, title, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (terms.length > 0) {
       const clauses = terms.map(() => `(body_text LIKE ? OR title LIKE ?)`);
-      sql += ` WHERE ${clauses.join(" AND ")}`;
+      baseSql += ` WHERE ${clauses.join(" AND ")}`;
       for (const term of terms) {
         const like = "%" + term + "%";
         params.push(like, like);
       }
     }
-    sql += ` ORDER BY updated_at DESC`;
-    const result = await env.DB.prepare(sql)
-      .bind(...params)
-      .all<{
-        path: string;
-        title: string;
-        updated_at: string;
-      }>();
-    if (!result.success) throw new Error("SEARCH_FAILED");
+    baseSql += ` ORDER BY updated_at DESC`;
+
+    let offset = 0;
+    let candidatesScanned = 0;
+    let budgetExhausted = false;
+    const visible: Array<{ path: string; title: string }> = [];
+
+    while (
+      visible.length < RESULT_LIMIT &&
+      candidatesScanned < MAX_CANDIDATES
+    ) {
+      const pageResult = await env.DB.prepare(`${baseSql} LIMIT ? OFFSET ?`)
+        .bind(...params, PAGE_SIZE, offset)
+        .all<{
+          path: string;
+          title: string;
+          updated_at: string;
+        }>();
+      if (!pageResult.success) throw new Error("SEARCH_FAILED");
+      const pageRows = pageResult.results;
+      if (pageRows.length === 0) break;
+      candidatesScanned += pageRows.length;
+      offset += PAGE_SIZE;
+      for (const row of pageRows) {
+        if (visible.length >= RESULT_LIMIT) break;
+        if (canAccess(agent, row.path, "read", rules)) {
+          visible.push({ path: row.path, title: row.title });
+        }
+      }
+      if (pageRows.length < PAGE_SIZE) break;
+    }
+
+    budgetExhausted =
+      candidatesScanned >= MAX_CANDIDATES && visible.length < RESULT_LIMIT;
+
     // Index staleness is measured against the last successful sync
     // timestamp, not against the age of the newest indexed document.
     const syncResult = await env.DB.prepare(
@@ -1082,14 +1137,7 @@ export async function searchIndex(
     ).toISOString();
     const syncedAt = syncResult?.synced_at ?? null;
     const indexStale = syncedAt === null || syncedAt < staleThreshold;
-    const resultLimit = 50;
-    const visible: Array<{ path: string; title: string }> = [];
-    for (const row of result.results) {
-      if (visible.length >= resultLimit) break;
-      if (canAccess(agent, row.path, "read", rules)) {
-        visible.push({ path: row.path, title: row.title });
-      }
-    }
+
     await audit(env, agent.agent_id, "read", "search", "allow");
     return {
       content: [
@@ -1100,6 +1148,8 @@ export async function searchIndex(
             index_stale: indexStale,
             count: visible.length,
             results: visible,
+            candidates_scanned: candidatesScanned,
+            budget_exhausted: budgetExhausted,
           }),
         },
       ],
