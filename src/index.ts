@@ -667,19 +667,8 @@ export async function proposeMemoryUpdate(
       )
         .bind(prNumber, prUrl, now, effectiveProposalId)
         .run();
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : "UNKNOWN";
-      await audit(env, agent.agent_id, "write", canonical, "error", errMsg);
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Proposal failed: " + errMsg }],
-      };
-    }
-    try {
-      // Inner try/finally: the write lock is held for the entire body below
-      // and released in the finally clause, even on error. No catch here —
-      // errors propagate through the finally to the outer catch (line 287's
-      // try), which handles error auditing and responses.
+
+      // Merge attempt is best-effort; the PR remains open for manual merge.
       try {
         await githubRequest(
           env,
@@ -706,12 +695,36 @@ export async function proposeMemoryUpdate(
         commitSha ?? undefined,
         authorization.matchedRuleIds,
       );
-      // Record the canonical revision under the per-path write lock. Because the
-      // lock serializes proposals for this path, invocation order matches D1
-      // update order: the lock holder's commit SHA is always the latest
-      // canonical revision. No conditional upsert is needed — the lock is the
-      // ordering mechanism. Git SHAs are never compared lexicographically.
+      // Record the canonical revision under the per-path write lock. Before
+      // writing, re-verify we still hold the lock: if the lease expired while
+      // the GitHub write was in flight, a successor may have taken the lock
+      // and we must not overwrite canonical state or release their lock.
       if (commitSha) {
+        const stillHoldsLock = await checkLockOwnership(
+          env,
+          canonical,
+          lockHolder,
+        );
+        if (!stillHoldsLock) {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "LOCK_EXPIRED",
+          );
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: "Write lock expired during execution." },
+            ],
+          };
+        }
+        // canonical_revisions stores the commit SHA of the content that was
+        // successfully indexed into search_index. It does NOT represent the
+        // default-branch HEAD or any PR merge state — PR merge order is
+        // independent of proposal order and is not tracked here.
         await env.DB.prepare(
           `INSERT INTO canonical_revisions (path, revision, updated_at)
            VALUES (?, ?, ?)
@@ -721,8 +734,10 @@ export async function proposeMemoryUpdate(
         )
           .bind(canonical, commitSha, now)
           .run();
-        // indexDocument runs under the same lock, so no concurrent proposal can
-        // update canonical_revisions between this check and the index write.
+        // indexDocument runs under the same lock. It independently re-checks
+        // canonical_revisions and rejects any event whose revision does not
+        // match, providing defense-in-depth for any caller that bypasses the
+        // lock.
         await indexDocument(env, canonical, content, commitSha, now);
       }
 
@@ -743,8 +758,10 @@ export async function proposeMemoryUpdate(
         ],
       };
     } finally {
-      // Always release the write lock, even on error, so other proposals are
-      // not blocked indefinitely. Lock expiry is a safety net for crashes.
+      // Always release the write lock, even on error or early return, so
+      // other proposals are not blocked indefinitely. Lock expiry is a safety
+      // net for crashed holders; releaseWriteLock only deletes the row if the
+      // holder matches, so a stale holder cannot release a successor's lock.
       await releaseWriteLock(env, canonical, lockHolder);
     }
   } catch (error) {
@@ -816,7 +833,7 @@ export function buildSearchTerms(title: string, content: string): string {
 // never compared lexicographically for revision ordering.
 const LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-async function acquireWriteLock(
+export async function acquireWriteLock(
   env: Env,
   path: string,
   holder: string,
@@ -834,7 +851,7 @@ async function acquireWriteLock(
   return (result.meta?.changes ?? 0) > 0;
 }
 
-async function releaseWriteLock(
+export async function releaseWriteLock(
   env: Env,
   path: string,
   holder: string,
@@ -842,6 +859,26 @@ async function releaseWriteLock(
   await env.DB.prepare(`DELETE FROM write_locks WHERE path = ? AND holder = ?`)
     .bind(path, holder)
     .run();
+}
+
+// Verifies the caller still holds the write lock for the given path.
+// Called before every critical state mutation (canonical_revisions write,
+// indexDocument) to prevent a stale holder whose lease has expired from
+// overwriting state or releasing a successor's lock. D1 serializes writes
+// and JavaScript is single-threaded, so a successful check means no other
+// proposal can interleave before the mutation completes.
+export async function checkLockOwnership(
+  env: Env,
+  path: string,
+  holder: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const row = await env.DB.prepare(
+    `SELECT holder FROM write_locks WHERE path = ? AND expires_at > ?`,
+  )
+    .bind(path, now)
+    .first<{ holder: string }>();
+  return row?.holder === holder;
 }
 
 // Best-effort index sync: never fail a proposal because indexing failed.
