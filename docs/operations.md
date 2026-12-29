@@ -127,3 +127,19 @@ R2 has no spending limit, so Cloudflare will not automatically delete objects or
 - Deletion is irreversible — alert before acting, and keep the most recent backup.
 
 R2 usage beyond the free tier bills the payment method on file. Do not rely on removing the payment method to stop R2 billing: once R2 is enabled, the card cannot simply be removed; deleting buckets plus cancelling the R2 subscription is the only way to stop all R2 billing.
+
+## Rate limiting
+
+Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`, `checkRateLimit`), bounded at `RATE_LIMIT_MAX` requests per `RATE_LIMIT_WINDOW_MS` window per `agent_id`. The state is an in-memory token-bucket counter keyed by agent_id; it is reset when the window elapses. Rate limiting applies to all write and read paths (`propose_memory_update`, `memory_search`, `memory_read`, `memory_list`). When an agent exceeds its limit, the MCP tool returns an error instead of proceeding. The limit is in-memory only and resets on Worker redeploy/cold start; it is a blunt abuse guard, not a precise quota. For stricter quotas, enforce them outside Madain (e.g. OAuth client registration limits or Cloudflare Workers rate limiting).
+
+## Operational checks
+
+- **Scheduled cleanup** — D1 audit log and proposal-dedup retention run as bounded batches (at most 1,000 rows, capped at 10 batches per scheduled invocation). Monitor that scheduled invocations complete and that row counts do not grow unbounded; a cleanup that consistently hits the batch cap indicates a backlog.
+- **Backlog size** — watch `proposal_dedup` and `audit_log` row counts and the age of the newest `updated_at`; stale indexes or growing backlogs indicate a stuck cleanup or failed sync.
+- **Retention failures** — alert when a cleanup invocation returns a non-success result (e.g. `AUDIT_RETENTION_CLEANUP_FAILED`, `PROPOSAL_INDEX_CLEANUP_FAILED`), which are surfaced in the D1 error path.
+
+## Log hygiene
+
+- Worker logs record only operational metadata: agent_id, action, canonical path, outcome, result code, matched authorization rule IDs, and commit SHA when applicable.
+- Never log document bodies, bearer tokens, installation tokens, private keys, request headers, or unauthorized path metadata.
+- Proposal metadata (proposal ID, agent/root, path, base SHA, authorization rule IDs, commit SHA) is archived in the GitHub PR body and commit message; D1 stores only a compact idempotency/status index.

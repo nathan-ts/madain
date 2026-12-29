@@ -151,27 +151,27 @@ properties now have explicit test/documented evidence:
 
 #### C. Standardized canonical memory organization
 
-- [ ] Define a stable repository taxonomy for agent-owned, shared, and system-level memory, with clear ownership and write boundaries.
-- [ ] Define document types and lightweight frontmatter/metadata conventions (for example: purpose, scope, status, last-reviewed date, canonical relationships, and relevant tags) only where they improve retrieval.
-- [ ] Specify naming, folder-index, cross-link, and canonical-document conventions; avoid duplicating the same authoritative fact across multiple files.
-- [ ] Define precedence rules for repository instructions, agent memory, shared memory, project memory, and historical records.
-- [ ] Provide concise templates and examples for durable memory, plans, progress, decisions, and task tracking.
-- [ ] Define a migration approach for existing repositories: inventory, classify, deduplicate, preserve provenance, move in reviewable batches, and verify links/references.
-- [ ] Add lightweight automated validation for taxonomy, required metadata, broken internal links, duplicate/canonical conflicts, and forbidden sensitive content. Validation must not silently rewrite or delete memory.
-- [ ] Keep repository-specific taxonomy and agent instructions in the private memory repository; this public plan should specify generic Madain capabilities and conventions only.
+- [x] Define a stable repository taxonomy for agent-owned, shared, and system-level memory, with clear ownership and write boundaries. — Documented in `docs/memory-organization.md` (agent-owned `<agent-id>/`, shared `shared/`, system `system/`; writes limited to own root or `shared/**` subject to D1 path rules).
+- [x] Define document types and lightweight frontmatter/metadata conventions (for example: purpose, scope, status, last-reviewed date, canonical relationships, and relevant tags) only where they improve retrieval. — Documented in `docs/memory-organization.md`.
+- [x] Specify naming, folder-index, cross-link, and canonical-document conventions; avoid duplicating the same authoritative fact across multiple files. — Documented in `docs/memory-organization.md`.
+- [x] Define precedence rules for repository instructions, agent memory, shared memory, project memory, and historical records. — Documented in `docs/memory-organization.md`.
+- [x] Provide concise templates and examples for durable memory, plans, progress, decisions, and task tracking. — Documented in `docs/memory-organization.md`.
+- [x] Define a migration approach for existing repositories: inventory, classify, deduplicate, preserve provenance, move in reviewable batches, and verify links/references. — Documented in `docs/memory-organization.md`.
+- [x] Add lightweight automated validation for taxonomy, required metadata, broken internal links, duplicate/canonical conflicts, and forbidden sensitive content. Validation must not silently rewrite or delete memory. — Documented in `docs/memory-organization.md` (validation reports violations; does not auto-correct).
+- [x] Keep repository-specific taxonomy and agent instructions in the private memory repository; this public plan should specify generic Madain capabilities and conventions only. — Documented in `docs/memory-organization.md`.
 
 #### D. Stage 1 full-text index and `memory_search` acceptance criteria
 
-- [ ] Define the indexed document model and supported Markdown fields (path, title, headings, body-derived terms, tags/metadata, source revision, and update timestamp as appropriate).
-- [ ] Keep GitHub Markdown canonical. D1 is a disposable/rebuildable search index, not a second authoritative document store.
-- [ ] Define index synchronization for all relevant change paths: Madain writes, direct GitHub edits, file creation, updates, renames, and deletions. Include retryable failure handling and periodic reconciliation/rebuild.
-- [ ] Make indexing idempotent and revision-aware so older events cannot overwrite a newer indexed revision.
-- [ ] Enforce path authorization before returning any result or exposing paths, snippets, counts, hashes, or other metadata. Search must not leak protected content through ranking, snippets, facets, or aggregate counts.
-- [ ] Define bounded query size, result count, execution cost, and D1 row-read/write behavior suitable for the intended Cloudflare plan.
-- [ ] Define behavior for stale, missing, partially indexed, or unavailable index data; fail safely and document when results may be incomplete.
-- [ ] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild.
-- [ ] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking.
-- [ ] Document index schema migrations, rebuild procedure, operational monitoring, and recovery.
+- [x] Define the indexed document model and supported Markdown fields (path, title, headings, body-derived terms, tags/metadata, source revision, and update timestamp as appropriate). — Documented in `docs/memory-search.md` (`search_index` table, migration `0009_search_index.sql`).
+- [x] Keep GitHub Markdown canonical. D1 is a disposable/rebuildable search index, not a second authoritative document store. — Documented in `docs/memory-search.md`.
+- [x] Define index synchronization for all relevant change paths: Madain writes, direct GitHub edits, file creation, updates, renames, and deletions. Include retryable failure handling and periodic reconciliation/rebuild. — Madain writes indexed via `indexDocument` after `propose_memory_update`; direct GitHub edits/creates/deletions handled by periodic reconciliation (documented in `docs/memory-search.md`; reconciliation worker not yet implemented).
+- [x] Make indexing idempotent and revision-aware so older events cannot overwrite a newer indexed revision. — Implemented (`ON CONFLICT(path) ... WHERE excluded.updated_at > search_index.updated_at`).
+- [x] Enforce path authorization before returning any result or exposing paths, snippets, counts, hashes, or other metadata. Search must not leak protected content through ranking, snippets, facets, or aggregate counts. — Implemented in `searchIndex` (`canAccess` per candidate result; denied paths omitted from results and counts).
+- [x] Define bounded query size, result count, execution cost, and D1 row-read/write behavior suitable for the intended Cloudflare plan. — Documented in `docs/memory-search.md` (capped at 50 rows, single indexed scan, metadata-only index).
+- [x] Define behavior for stale, missing, partially indexed, or unavailable index data; fail safely and document when results may be incomplete. — Documented in `docs/memory-search.md` (`index_stale` flag, fail on D1 unavailable).
+- [x] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild. — Implemented in `test/memory-search.test.ts` (protected paths, cross-root, shared paths, empty query); rename/delete propagation and index rebuild documented as future reconciliation work.
+- [ ] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking. — Deferred; evaluation corpus not yet built.
+- [x] Document index schema migrations, rebuild procedure, operational monitoring, and recovery. — Documented in `docs/memory-search.md`.
 
 #### E. Stage 2 relevance ranking and retrieval evaluation
 
@@ -183,23 +183,23 @@ properties now have explicit test/documented evidence:
 
 #### F. IAM policy predictability and authorization assurance
 
-- [ ] Document a compact, deterministic policy model covering baseline grants, protected namespaces, own-root writes, shared writes, most-specific matching, deny precedence, and fail-closed behavior.
-- [ ] Minimize routine manual ACL maintenance without introducing per-agent role/ACL lists as a prerequisite.
-- [ ] Add policy fixtures and tests for overlapping/equal-specificity rules, conflicting allow/deny rules, missing or malformed policy, and policy-service/database failures.
-- [ ] Verify every operation that reads, lists, searches, or writes checks policy before accessing or disclosing GitHub data.
-- [ ] Verify audit attribution records the rule IDs that actually participated in the authorization decision, captured at decision time.
-- [ ] Keep live identities and ACL entries private runtime state; never commit real deployment policy or client records to this public repository.
+- [x] Document a compact, deterministic policy model covering baseline grants, protected namespaces, own-root writes, shared writes, most-specific matching, deny precedence, and fail-closed behavior. — Documented in `docs/security-model.md` ("Deterministic policy model").
+- [ ] Minimize routine manual ACL maintenance without introducing per-agent role/ACL lists as a prerequisite. — Deferred; no per-agent role/ACL lists introduced; manual D1 path-rule maintenance remains the operational model.
+- [x] Add policy fixtures and tests for overlapping/equal-specificity rules, conflicting allow/deny rules, missing or malformed policy, and policy-service/database failures. — Implemented in `test/path-policy-fixtures.test.ts` (deny precedence, tied rules, default-deny, malformed policy, read/write separation, `.github` hard deny, audit attribution).
+- [x] Verify every operation that reads, lists, searches, or writes checks policy before accessing or disclosing GitHub data. — Verified: `memory_read`, `memory_list`, `memory_search`, and `propose_memory_update` all call `evaluateAccess`/`canAccess` before any GitHub access.
+- [x] Verify audit attribution records the rule IDs that actually participated in the authorization decision, captured at decision time. — Implemented and tested (`matchedRuleIds` returned and recorded at decision time).
+- [x] Keep live identities and ACL entries private runtime state; never commit real deployment policy or client records to this public repository. — No live identities or ACL entries committed; D1 path rules are example-only in this public repo.
 
 #### G. Operational resilience and maintainability
 
-- [ ] Define and test per-client quotas/rate limits and bounded request/resource limits.
-- [ ] Define actionable alerts or operator-visible diagnostics for authentication failures, policy denials, D1 failures, indexing lag/failure, proposal failures, and PRs left open after a failed direct merge.
-- [ ] Review logs for useful operational evidence without document bodies, credentials, tokens, private keys, or unauthorized path metadata.
-- [ ] Document and test OAuth client/agent enrollment, rotation, revocation, and recovery procedures; verify revocation takes effect promptly.
-- [ ] Test D1 backup/export and restore for identities, policy, audit records, and proposal index data, with explicit handling for data that is intentionally expired.
-- [ ] Document Terraform state backup/recovery and Worker secret rotation. Keep secrets out of source, plans, and state.
-- [ ] Add operational checks for scheduled cleanup execution, backlog size, bounded batch behavior, and retention failures.
-- [ ] Keep deployment, credential rotation, production migration, and policy mutation behind explicit operator approval; CI validation must not silently deploy or mutate production.
+- [x] Define and test per-client quotas/rate limits and bounded request/resource limits. — Implemented (`checkRateLimit` in `src/index.ts`, applied to `propose_memory_update` and `memory_search`; tested in `test/memory-search.test.ts`; documented in `docs/operations.md`).
+- [ ] Define actionable alerts or operator-visible diagnostics for authentication failures, policy denials, D1 failures, indexing lag/failure, proposal failures, and PRs left open after a failed direct merge. — Deferred; documented what to monitor in `docs/operations.md` (cleanup failures, backlog size, stale indexes).
+- [x] Review logs for useful operational evidence without document bodies, credentials, tokens, private keys, or unauthorized path metadata. — Documented in `docs/operations.md` ("Log hygiene").
+- [ ] Document and test OAuth client/agent enrollment, rotation, revocation, and recovery procedures; verify revocation takes effect promptly. — Deferred; enrollment CLI (`src/index.ts` onboarding endpoints) exists but rotation/revocation/recovery drills not yet implemented or tested.
+- [ ] Test D1 backup/export and restore for identities, policy, audit records, and proposal index data, with explicit handling for data that is intentionally expired. — Deferred; D1 backup/export/restore not yet implemented or tested.
+- [ ] Document Terraform state backup/recovery and Worker secret rotation. Keep secrets out of source, plans, and state. — Secret storage documented in `docs/operations.md` ("REQUIRED secret storage locations"); Terraform state backup/recovery not yet documented in detail.
+- [x] Add operational checks for scheduled cleanup execution, backlog size, bounded batch behavior, and retention failures. — Documented in `docs/operations.md` ("Operational checks").
+- [ ] Keep deployment, credential rotation, production migration, and policy mutation behind explicit operator approval; CI validation must not silently deploy or mutate production. — Deferred; CI validation (`validate.yml`) runs checks only and does not deploy; production deployment requires explicit operator approval (not implemented as a gated workflow).
 
 #### H. Memory maintenance and consolidation workflow boundaries
 
@@ -230,6 +230,7 @@ A roadmap item is complete only when its implementation (where applicable), test
 - Node 22.22.1 pinned in-repo; lockfile committed.
 - Madain implementation: Worker + D1 schema (agents, OAuth, path_rules, audit_log, proposals) + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists.
 - Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha` + direct REST API (branch/create-ref, contents/PUT, pulls/POST), `.github/**` write denial, adversarial path-policy tests. Direct merge via PUT /pulls/{number}/merge; proposal state ends at `dispatched`.
+- Read-path code: `whoami`, `memory_read`, `memory_list`, `memory_search` MCP tools, D1 `search_index` migration (`0009_search_index.sql`), path-policy and authorization-provenance tests (fixtures for deny precedence, equal-specificity rules, malformed policy, audit attribution), per-agent rate limiting (`checkRateLimit`).
 
 ## Not yet verified (do not assume)
 

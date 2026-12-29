@@ -24,6 +24,18 @@ The initial scaffold has no safe token enrollment, rotation or administrative re
 - Policy is loaded from D1 for each operation; unavailable or malformed policy fails closed.
 - Enumeration tools must filter before responding. Never expose unauthorized names, paths, snippets, hashes or counts.
 
+## Deterministic policy model
+
+Policy evaluation is deterministic and order-independent:
+
+1. **Baseline grant** — authenticated agents receive repository-wide read access; writes are limited to the agent's own root and `shared/**`.
+2. **Protected namespaces** — D1 path rules restrict sensitive namespaces (e.g. `.github/**`).
+3. **Most-specific matching** — among enabled rules matching the path, the longest `path` wins; ties merge their allow/deny lists.
+4. **Deny precedence** — the deny list overrules the allow list for the winning rule(s).
+5. **Fail-closed** — no applicable rule grants access, missing/malformed policy data, or unavailable policy data all deny. Empty or unmatched policy never grants access.
+6. **Decision-time attribution** — the IDs of all equally-specific rules participating in the decision are returned with the result and captured at decision time, never reconstructed from later policy state.
+7. **Read/write separation** — read and write use separate allow/deny lists per rule.
+
 ## Path safety
 
 Use relative POSIX repository paths. Reject absolute paths, empty/dot/dot-dot segments, backslashes, percent-encoded paths, control characters, non-NFC Unicode, whitespace-padded segments and reserved dot-prefixed paths. Use segment-boundary checks, never naive prefix checks.

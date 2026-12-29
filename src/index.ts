@@ -86,6 +86,27 @@ const AUDIT_CLEANUP_BATCH_SIZE = 1000;
 const AUDIT_CLEANUP_MAX_BATCHES = 10;
 const PROPOSAL_INDEX_RETENTION_DAYS = 90;
 
+// Per-agent rate limiting (token bucket, fixed window). Bounded in-memory state
+// keyed by agent_id; never stores document bodies or credentials.
+export const RATE_LIMIT_MAX = 60; // requests per window per agent
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const rateLimitState = new Map<
+  string,
+  { count: number; windowStart: number }
+>();
+
+export function checkRateLimit(agentId: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitState.get(agentId);
+  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    rateLimitState.set(agentId, { count: 1, windowStart: now });
+    return true;
+  }
+  if (entry.count >= RATE_LIMIT_MAX) return false;
+  entry.count++;
+  return true;
+}
+
 // Retain detailed audit events for 90 days. Process bounded batches so a
 // backlog cannot consume an unbounded share of the D1 daily write allowance.
 // The existing idx_audit_time index supports the cutoff/order lookup.
@@ -203,6 +224,12 @@ export async function proposeMemoryUpdate(
     summary,
   }: { path: string; content: string; title: string; summary: string },
 ): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  if (!checkRateLimit(agent.agent_id)) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: "Rate limit exceeded." }],
+    };
+  }
   if (!hasScope(agent, "memory:write")) {
     await audit(
       env,
@@ -631,6 +658,7 @@ export async function proposeMemoryUpdate(
       commitSha ?? undefined,
       authorization.matchedRuleIds,
     );
+    await indexDocument(env, canonical, content, commitSha ?? "", now);
     return {
       content: [
         {
@@ -654,6 +682,56 @@ export async function proposeMemoryUpdate(
       isError: true,
       content: [{ type: "text", text: "Proposal failed: " + errMsg }],
     };
+  }
+}
+
+export function extractTitle(content: string): string {
+  const match = /^#\s+(.+)/m.exec(content);
+  return match ? match[1].trim() : "";
+}
+
+// Derive searchable terms from title + body: strip Markdown syntax, lowercase,
+// deduplicate. Stored in search_index.body_text for LIKE matching.
+export function buildSearchTerms(title: string, content: string): string {
+  const stripped = content
+    .replace(/^#{1,6}\s+/gm, " ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/[^A-Za-z0-9\s]/g, " ")
+    .toLowerCase();
+  const terms = [
+    ...new Set((title + " " + stripped).split(/\s+/).filter(Boolean)),
+  ];
+  return terms.join(" ");
+}
+
+// Best-effort index sync: never fail a proposal because indexing failed.
+// Idempotent and revision-aware via updated_at: an older event never
+// overwrites a newer indexed revision.
+export async function indexDocument(
+  env: Env,
+  path: string,
+  content: string,
+  revision: string,
+  updatedAt: string,
+): Promise<void> {
+  try {
+    const title = extractTitle(content) || path.split("/").pop() || path;
+    const bodyText = buildSearchTerms(title, content);
+    await env.DB.prepare(
+      `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at)
+       VALUES (?, ?, ?, [], ?, ?)
+       ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         body_text = excluded.body_text,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at
+       WHERE excluded.updated_at > search_index.updated_at`,
+    )
+      .bind(path, title, bodyText, revision, updatedAt)
+      .run();
+  } catch {
+    // Index sync is best-effort.
   }
 }
 
@@ -907,7 +985,111 @@ function createServer(env: Env, agent: Agent) {
     },
   );
 
+  server.registerTool(
+    "memory_search",
+    {
+      description:
+        "Search indexed memory documents. Enforces path policy; returns only documents the agent may read.",
+      inputSchema: {
+        query: z.string().min(1).max(200),
+      },
+    },
+    async ({ query }) => {
+      if (!hasScope(agent, "memory:read")) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Access denied." }],
+        };
+      }
+      if (!checkRateLimit(agent.agent_id)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Rate limit exceeded." }],
+        };
+      }
+      return searchIndex(env, agent, query);
+    },
+  );
+
   return server;
+}
+
+export async function searchIndex(
+  env: Env,
+  agent: Agent,
+  query: string,
+): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  const q = query.trim();
+  if (!q) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: "Invalid query." }],
+    };
+  }
+  try {
+    const rules = await loadRules(env);
+    const terms = q.split(/\s+/).filter(Boolean);
+    let sql = `SELECT path, title, updated_at FROM search_index`;
+    const params: unknown[] = [];
+    if (terms.length > 0) {
+      const clauses = terms.map(() => `(body_text LIKE ? OR title LIKE ?)`);
+      sql += ` WHERE ${clauses.join(" AND ")}`;
+      for (const term of terms) {
+        const like = "%" + term + "%";
+        params.push(like, like);
+      }
+      sql += ` ORDER BY updated_at DESC LIMIT 50`;
+    }
+    const result = await env.DB.prepare(sql)
+      .bind(...params)
+      .all<{
+        path: string;
+        title: string;
+        updated_at: string;
+      }>();
+    if (!result.success) throw new Error("SEARCH_FAILED");
+    const staleThreshold = new Date(
+      Date.now() - 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const newest = result.results.reduce(
+      (max, row) => (row.updated_at > max ? row.updated_at : max),
+      "",
+    );
+    const indexStale = newest < staleThreshold;
+    const visible: Array<{ path: string; title: string }> = [];
+    for (const row of result.results) {
+      if (canAccess(agent, row.path, "read", rules)) {
+        visible.push({ path: row.path, title: row.title });
+      }
+    }
+    await audit(env, agent.agent_id, "read", "search", "allow");
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            query: q,
+            index_stale: indexStale,
+            count: visible.length,
+            results: visible,
+          }),
+        },
+      ],
+    };
+  } catch (error) {
+    await audit(
+      env,
+      agent.agent_id,
+      "read",
+      "search",
+      "error",
+      error instanceof Error ? error.message : "UNKNOWN",
+    );
+    return {
+      isError: true,
+      content: [{ type: "text", text: "Search failed." }],
+    };
+  }
 }
 
 async function handleOAuthMetadata(
