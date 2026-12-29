@@ -193,21 +193,24 @@ async function cleanupBackups(env: Env, ctx: ExecutionContext): Promise<void> {
 // Secret patterns scanned in proposed content before any GitHub write.
 // Pattern names only are reported; matched values are never logged or returned.
 const SECRET_PATTERNS: [RegExp, string][] = [
-  [/AKIA[0-9A-Z]{16}/g, "aws_access_key"],
-  [/ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}/g, "github_token"],
-  [/-----BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY-----/g, "private_key"],
+  [/AKIA[0-9A-Z]{16}/, "aws_access_key"],
+  [/ghp_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}/, "github_token"],
+  [/-----BEGIN (RSA|EC|OPENSSH|DSA) PRIVATE KEY-----/, "private_key"],
   [
-    /(?:password|secret|api[_-]?key|token|access[_-]?token)\s*[:=]\s*['"][^'"]{8,}['"]/gi,
+    /(?:password|secret|api[_-]?key|token|access[_-]?token)\s*[:=]\s*['"][^'"]{8,}['"]/i,
     "secret_assignment",
   ],
 ];
 
-// Returns the names of any secret patterns matched in `content`. Never returns
-// matched values, so secrets are never logged or surfaced to a caller.
-function scanForSecrets(content: string): string[] {
+// Returns the names of any secret patterns matched in the provided text.
+// Never returns matched values, so secrets are never logged or surfaced.
+// Patterns have no global flag: RegExp.test() is called fresh each time and
+// never mutates shared state, so the patterns are safe to reuse across Worker
+// requests.
+export function scanForSecrets(text: string): string[] {
   const found: string[] = [];
   for (const [pattern, name] of SECRET_PATTERNS) {
-    if (pattern.test(content)) found.push(name);
+    if (pattern.test(text)) found.push(name);
   }
   return found;
 }
@@ -302,9 +305,14 @@ export async function proposeMemoryUpdate(
     }
 
     // Secret-pattern pre-check: block proposed content that contains likely
-    // secrets before any GitHub write call. Matched values are never logged
+    // secrets before any GitHub write call. Scans content, title, and summary
+    // because all three are written to GitHub. Matched values are never logged
     // or returned; only pattern categories are recorded.
-    const secretHits = scanForSecrets(content);
+    const secretHits = [
+      ...scanForSecrets(content),
+      ...scanForSecrets(title),
+      ...scanForSecrets(summary),
+    ];
     if (secretHits.length > 0) {
       await audit(
         env,

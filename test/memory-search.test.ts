@@ -4,6 +4,7 @@ import {
   checkRateLimit,
   extractTitle,
   RATE_LIMIT_MAX,
+  scanForSecrets,
   searchIndex,
 } from "../src/index";
 import type { Agent, Env, PathRule } from "../src/types";
@@ -225,5 +226,45 @@ describe("rate limiting", () => {
     }
     expect(checkRateLimit(agentA)).toBe(false);
     expect(checkRateLimit(agentB)).toBe(true);
+  });
+});
+
+describe("scanForSecrets", () => {
+  it("detects AWS access keys, GitHub tokens, private keys, and secret assignments", () => {
+    expect(scanForSecrets("key=AKIAIOSFODNN7EXAMPLE")).toContain(
+      "aws_access_key",
+    );
+    expect(
+      scanForSecrets("ghp_abcdefghijklmnopqrstuvwxyz0123456789abcd"),
+    ).toContain("github_token");
+    expect(scanForSecrets("-----BEGIN RSA PRIVATE KEY-----")).toContain(
+      "private_key",
+    );
+    expect(scanForSecrets('password = "supersecret123"')).toContain(
+      "secret_assignment",
+    );
+  });
+
+  it("does not match benign content", () => {
+    expect(scanForSecrets("just a normal note with nothing secret")).toEqual(
+      [],
+    );
+    expect(scanForSecrets('api_key = ""')).toEqual([]);
+  });
+
+  it("is safe to call repeatedly on shared patterns (no lastIndex mutation)", () => {
+    const withSecret = "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789abcd";
+    const without = "nothing secret here";
+    for (let i = 0; i < 10; i++) {
+      expect(scanForSecrets(withSecret)).toContain("github_token");
+      expect(scanForSecrets(without)).toEqual([]);
+    }
+  });
+
+  it("scans title and summary in addition to content", () => {
+    expect([
+      ...scanForSecrets("title"),
+      ...scanForSecrets("summary AKIAIOSFODNN7EXAMPLE"),
+    ]).toContain("aws_access_key");
   });
 });
