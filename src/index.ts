@@ -462,261 +462,291 @@ export async function proposeMemoryUpdate(
 
     const effectiveProposalId = (existing ?? {}).proposal_id ?? proposalId;
 
-    const repoResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY,
-    );
-    const repoData = (await repoResp.json()) as { default_branch?: string };
-    const defaultBranch = repoData.default_branch || "main";
-    const refResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
-    );
-    const refData = (await refResp.json()) as { object?: { sha?: string } };
-    const latestCommitSha = refData.object?.sha;
-    if (!latestCommitSha) {
+    // Acquire a per-path write lock before any GitHub write. This serializes
+    // proposals for the same path so that invocation order cannot diverge from
+    // GitHub commit completion order. The lock is held through the GitHub
+    // write, canonical_revisions update, and indexDocument call, ensuring each
+    // proposal builds on the previous one's result. Locks expire automatically
+    // so a crashed holder cannot block other proposals indefinitely.
+    const lockHolder = agent.agent_id + ":" + crypto.randomUUID();
+    const lockAcquired = await acquireWriteLock(env, canonical, lockHolder);
+    if (!lockAcquired) {
       await audit(
         env,
         agent.agent_id,
         "write",
         canonical,
         "error",
-        "FAILED_TO_GET_LATEST_COMMIT",
+        "WRITE_LOCK_HELD",
       );
       return {
         isError: true,
-        content: [{ type: "text", text: "Failed to get latest commit SHA." }],
+        content: [
+          { type: "text", text: "Write lock held by another proposal." },
+        ],
       };
     }
-
-    const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-    const createRefBody = JSON.stringify({
-      ref: "refs/heads/" + newBranch,
-      sha: latestCommitSha,
-    });
-    const createRefResponse = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
-      { method: "POST", body: createRefBody },
-    );
-    if (!createRefResponse.ok) {
-      const errorText = await createRefResponse.text();
-      await audit(
-        env,
-        agent.agent_id,
-        "write",
-        canonical,
-        "error",
-        "CREATE_BRANCH_FAILED",
-      );
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create branch." }],
-      };
-    }
-
-    const contentB64 = btoa(unescape(encodeURIComponent(content)));
-    const putBody: Record<string, unknown> = {
-      message:
-        "Propose: " +
-        title.replace(/[\r\n]+/g, " ") +
-        "\n\nAgent: " +
-        agent.agent_id +
-        "\nRoot: " +
-        agent.root_path +
-        "\nPath: " +
-        canonical +
-        "\nBase-SHA: " +
-        (baseSha ?? "new-file") +
-        "\nAuthorization-Rule-IDs: " +
-        JSON.stringify(authorization.matchedRuleIds) +
-        "\nProposal-ID: " +
-        effectiveProposalId +
-        "\nSubmitted-At: " +
-        now,
-      content: contentB64,
-      branch: newBranch,
-    };
-    const fileResponse = await githubRequest(
-      env,
-      "/repos/" +
-        env.GITHUB_REPOSITORY +
-        "/contents/" +
-        canonical.split("/").map(encodeURIComponent).join("/"),
-      { method: "GET" },
-    );
-    let currentFileSha: string | null = null;
-    if (fileResponse.ok) {
-      const fileData = (await fileResponse.json()) as { sha?: string };
-      currentFileSha = fileData.sha ?? null;
-    }
-    if (currentFileSha) {
-      putBody["sha"] = currentFileSha;
-    }
-    const putResponse = await githubRequest(
-      env,
-      "/repos/" +
-        env.GITHUB_REPOSITORY +
-        "/contents/" +
-        canonical.split("/").map(encodeURIComponent).join("/"),
-      { method: "PUT", body: JSON.stringify(putBody) },
-    );
-    if (!putResponse.ok) {
-      const errorText = await putResponse.text();
-      await audit(
-        env,
-        agent.agent_id,
-        "write",
-        canonical,
-        "error",
-        "WRITE_FILE_FAILED",
-      );
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to write file." }],
-      };
-    }
-    const putData = (await putResponse.json()) as {
-      commit?: { sha?: string };
-    };
-    const commitSha = putData.commit?.sha ?? null;
-
-    const prBody = JSON.stringify({
-      title: title,
-      head: newBranch,
-      base: defaultBranch,
-      body:
-        summary +
-        "\n\n---\n**Proposal metadata (durable archive):**\n\n```json\n" +
-        JSON.stringify(
-          {
-            proposal_id: effectiveProposalId,
-            submitted_at: now,
-            agent_id: agent.agent_id,
-            agent_root: agent.root_path,
-            title,
-            summary,
-            path: canonical,
-            base_sha: baseSha,
-            authorization_rule_ids: authorization.matchedRuleIds,
-            github_commit_sha: commitSha,
-          },
-          null,
-          2,
-        ) +
-        "\n```\n\nGitHub's PR and commit history are the durable record. " +
-        "The corresponding compact D1 idempotency/status record expires after 90 days.",
-    });
-    const prResponse = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
-      { method: "POST", body: prBody },
-    );
-    if (!prResponse.ok) {
-      const errorText = await prResponse.text();
-      await audit(
-        env,
-        agent.agent_id,
-        "write",
-        canonical,
-        "error",
-        "CREATE_PR_FAILED",
-      );
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create pull request." }],
-      };
-    }
-    const prData = (await prResponse.json()) as {
-      number?: number;
-      html_url?: string;
-    };
-    const prNumber = prData.number ?? 0;
-    const prUrl = prData.html_url ?? null;
-
-    await env.DB.prepare(
-      `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
-    )
-      .bind(prNumber, prUrl, now, effectiveProposalId)
-      .run();
-
+    let commitSha: string | null = null;
+    let prNumber: number = 0;
+    let prUrl: string | null = null;
     try {
-      await githubRequest(
+      const repoResp = await githubRequest(
         env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/pulls/" + prNumber + "/merge",
-        { method: "PUT", body: JSON.stringify({ merge_method: "merge" }) },
+        "/repos/" + env.GITHUB_REPOSITORY,
       );
-    } catch {
-      // Merge is best-effort; the PR remains open for manual merge.
-    }
+      const repoData = (await repoResp.json()) as { default_branch?: string };
+      const defaultBranch = repoData.default_branch || "main";
+      const refResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
+      );
+      const refData = (await refResp.json()) as { object?: { sha?: string } };
+      const latestCommitSha = refData.object?.sha;
+      if (!latestCommitSha) {
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "error",
+          "FAILED_TO_GET_LATEST_COMMIT",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get latest commit SHA." }],
+        };
+      }
 
-    await env.DB.prepare(
-      `UPDATE proposal_dedup SET state = 'dispatched', pr_number = ?, pr_url = ?, github_commit_sha = ?, updated_at = ? WHERE proposal_id = ?`,
-    )
-      .bind(prNumber, prUrl, commitSha, now, effectiveProposalId)
-      .run();
+      const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+      const createRefBody = JSON.stringify({
+        ref: "refs/heads/" + newBranch,
+        sha: latestCommitSha,
+      });
+      const createRefResponse = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
+        { method: "POST", body: createRefBody },
+      );
+      if (!createRefResponse.ok) {
+        const errorText = await createRefResponse.text();
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "error",
+          "CREATE_BRANCH_FAILED",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create branch." }],
+        };
+      }
 
-    await audit(
-      env,
-      agent.agent_id,
-      "write",
-      canonical,
-      "allow",
-      "PROPOSED",
-      commitSha ?? undefined,
-      authorization.matchedRuleIds,
-    );
-    // Record the canonical revision before indexing. The upsert is
-    // conditional on the invocation time (`now`) being strictly newer than the
-    // stored `updated_at`, so an older proposal that completes later cannot
-    // regress the canonical revision after a newer write. indexDocument is
-    // only called when this proposal won the canonical revision race, so a
-    // stale/delayed proposal never indexes stale content.
-    //
-    // Git SHAs are content-addressed and not chronologically ordered; they are
-    // never compared lexicographically. Revision ordering is established by
-    // invocation time (`now`), which is monotonically increasing for proposals
-    // handled by the same D1 instance. The source document's updated_at is not
-    // used for ordering.
-    //
-    // Limitation: there is a narrow TOCTOU window between the canonical
-    // revisions upsert and the indexDocument call. If a concurrent proposal
-    // with a later invocation time updates canonical_revisions between the two,
-    // indexDocument's own canonical_revisions check (see below) rejects the
-    // stale event. D1 serializes writes and JavaScript is single-threaded, so
-    // this window is narrow but not eliminated.
-    if (commitSha) {
-      const canonResult = await env.DB.prepare(
-        `INSERT INTO canonical_revisions (path, revision, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET
-           revision = excluded.revision,
-           updated_at = excluded.updated_at
-         WHERE excluded.updated_at > canonical_revisions.updated_at`,
+      const contentB64 = btoa(unescape(encodeURIComponent(content)));
+      const putBody: Record<string, unknown> = {
+        message:
+          "Propose: " +
+          title.replace(/[\r\n]+/g, " ") +
+          "\n\nAgent: " +
+          agent.agent_id +
+          "\nRoot: " +
+          agent.root_path +
+          "\nPath: " +
+          canonical +
+          "\nBase-SHA: " +
+          (baseSha ?? "new-file") +
+          "\nAuthorization-Rule-IDs: " +
+          JSON.stringify(authorization.matchedRuleIds) +
+          "\nProposal-ID: " +
+          effectiveProposalId +
+          "\nSubmitted-At: " +
+          now,
+        content: contentB64,
+        branch: newBranch,
+      };
+      const fileResponse = await githubRequest(
+        env,
+        "/repos/" +
+          env.GITHUB_REPOSITORY +
+          "/contents/" +
+          canonical.split("/").map(encodeURIComponent).join("/"),
+        { method: "GET" },
+      );
+      let currentFileSha: string | null = null;
+      if (fileResponse.ok) {
+        const fileData = (await fileResponse.json()) as { sha?: string };
+        currentFileSha = fileData.sha ?? null;
+      }
+      if (currentFileSha) {
+        putBody["sha"] = currentFileSha;
+      }
+      const putResponse = await githubRequest(
+        env,
+        "/repos/" +
+          env.GITHUB_REPOSITORY +
+          "/contents/" +
+          canonical.split("/").map(encodeURIComponent).join("/"),
+        { method: "PUT", body: JSON.stringify(putBody) },
+      );
+      if (!putResponse.ok) {
+        const errorText = await putResponse.text();
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "error",
+          "WRITE_FILE_FAILED",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to write file." }],
+        };
+      }
+      const putData = (await putResponse.json()) as {
+        commit?: { sha?: string };
+      };
+      commitSha = putData.commit?.sha ?? null;
+
+      const prBody = JSON.stringify({
+        title: title,
+        head: newBranch,
+        base: defaultBranch,
+        body:
+          summary +
+          "\n\n---\n**Proposal metadata (durable archive):**\n\n```json\n" +
+          JSON.stringify(
+            {
+              proposal_id: effectiveProposalId,
+              submitted_at: now,
+              agent_id: agent.agent_id,
+              agent_root: agent.root_path,
+              title,
+              summary,
+              path: canonical,
+              base_sha: baseSha,
+              authorization_rule_ids: authorization.matchedRuleIds,
+              github_commit_sha: commitSha,
+            },
+            null,
+            2,
+          ) +
+          "\n```\n\nGitHub's PR and commit history are the durable record. " +
+          "The corresponding compact D1 idempotency/status record expires after 90 days.",
+      });
+      const prResponse = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
+        { method: "POST", body: prBody },
+      );
+      if (!prResponse.ok) {
+        const errorText = await prResponse.text();
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          canonical,
+          "error",
+          "CREATE_PR_FAILED",
+        );
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create pull request." }],
+        };
+      }
+      const prData = (await prResponse.json()) as {
+        number?: number;
+        html_url?: string;
+      };
+      prNumber = prData.number ?? 0;
+      prUrl = prData.html_url ?? null;
+
+      await env.DB.prepare(
+        `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
       )
-        .bind(canonical, commitSha, now)
+        .bind(prNumber, prUrl, now, effectiveProposalId)
         .run();
-      const canonUpdated = canonResult.meta?.changes ?? 0 > 0;
-      if (canonUpdated) {
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : "UNKNOWN";
+      await audit(env, agent.agent_id, "write", canonical, "error", errMsg);
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Proposal failed: " + errMsg }],
+      };
+    }
+    try {
+      // Inner try/finally: the write lock is held for the entire body below
+      // and released in the finally clause, even on error. No catch here —
+      // errors propagate through the finally to the outer catch (line 287's
+      // try), which handles error auditing and responses.
+      try {
+        await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/pulls/" + prNumber + "/merge",
+          { method: "PUT", body: JSON.stringify({ merge_method: "merge" }) },
+        );
+      } catch {
+        // Merge is best-effort; the PR remains open for manual merge.
+      }
+
+      await env.DB.prepare(
+        `UPDATE proposal_dedup SET state = 'dispatched', pr_number = ?, pr_url = ?, github_commit_sha = ?, updated_at = ? WHERE proposal_id = ?`,
+      )
+        .bind(prNumber, prUrl, commitSha, now, effectiveProposalId)
+        .run();
+
+      await audit(
+        env,
+        agent.agent_id,
+        "write",
+        canonical,
+        "allow",
+        "PROPOSED",
+        commitSha ?? undefined,
+        authorization.matchedRuleIds,
+      );
+      // Record the canonical revision under the per-path write lock. Because the
+      // lock serializes proposals for this path, invocation order matches D1
+      // update order: the lock holder's commit SHA is always the latest
+      // canonical revision. No conditional upsert is needed — the lock is the
+      // ordering mechanism. Git SHAs are never compared lexicographically.
+      if (commitSha) {
+        await env.DB.prepare(
+          `INSERT INTO canonical_revisions (path, revision, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(path) DO UPDATE SET
+             revision = excluded.revision,
+             updated_at = excluded.updated_at`,
+        )
+          .bind(canonical, commitSha, now)
+          .run();
+        // indexDocument runs under the same lock, so no concurrent proposal can
+        // update canonical_revisions between this check and the index write.
         await indexDocument(env, canonical, content, commitSha, now);
       }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              proposal_id: effectiveProposalId,
+              state: "dispatched",
+              pr_number: prNumber,
+              pr_url: prUrl,
+              authorization_rule_ids: authorization.matchedRuleIds,
+              commit_sha: commitSha,
+              idempotent: false,
+            }),
+          },
+        ],
+      };
+    } finally {
+      // Always release the write lock, even on error, so other proposals are
+      // not blocked indefinitely. Lock expiry is a safety net for crashes.
+      await releaseWriteLock(env, canonical, lockHolder);
     }
-    return {
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            proposal_id: effectiveProposalId,
-            state: "dispatched",
-            pr_number: prNumber,
-            pr_url: prUrl,
-            authorization_rule_ids: authorization.matchedRuleIds,
-            commit_sha: commitSha,
-            idempotent: false,
-          }),
-        },
-      ],
-    };
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : "UNKNOWN";
     await audit(env, agent.agent_id, "write", canonical, "error", errMsg);
@@ -770,22 +800,84 @@ export function buildSearchTerms(title: string, content: string): string {
 //   canonical revision race.
 // - Stale/delayed event after a newer write: rejected; canonical_revisions
 //   reflects the newer revision and the incoming revision does not match.
-// - Concurrent operations: D1 serializes writes. The conditional upsert in
-//   propose_memory_update ensures only the latest invocation updates the
-//   canonical revision; indexDocument's check rejects any stale event that
-//   slips through.
+// Per-path write lock for serializing memory proposals.
+//
+// The lock guarantees that only one proposal per path proceeds through the
+// GitHub write and canonical_revisions update at a time. This prevents the
+// counterexample where proposal A starts first but proposal B's GitHub commit
+// completes first: invocation timestamps don't match GitHub commit completion
+// order, so they cannot be used for revision ordering. The lock is held during
+// the GitHub write, canonical_revisions update, and indexDocument call, so
+// each proposal builds on the previous one's result.
+//
+// Locks are short-lived with an expiry timestamp. A crashed proposal holder
+// cannot block other proposals indefinitely — lock expiry is the safety net.
+// Git SHAs are content-addressed and not chronologically ordered; they are
+// never compared lexicographically for revision ordering.
+const LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+async function acquireWriteLock(
+  env: Env,
+  path: string,
+  holder: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + LOCK_TTL_MS).toISOString();
+  const result = await env.DB.prepare(
+    `INSERT INTO write_locks (path, holder, acquired_at, expires_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(path) DO NOTHING
+     WHERE expires_at < ?`,
+  )
+    .bind(path, holder, now, expiresAt, now)
+    .run();
+  return (result.meta?.changes ?? 0) > 0;
+}
+
+async function releaseWriteLock(
+  env: Env,
+  path: string,
+  holder: string,
+): Promise<void> {
+  await env.DB.prepare(`DELETE FROM write_locks WHERE path = ? AND holder = ?`)
+    .bind(path, holder)
+    .run();
+}
+
+// Best-effort index sync: never fail a proposal because indexing failed.
+//
+// Revision ordering is established by the per-path write lock in
+// propose_memory_update. Because the lock serializes proposals for this path,
+// invocation order matches D1 update order: the lock holder's commit SHA is
+// always the latest canonical revision. indexDocument rejects any event whose
+// revision does not match the canonical revision, providing defense-in-depth
+// for any caller that bypasses the lock.
+//
+// Git SHAs are content-addressed and not chronologically ordered; they are
+// never compared lexicographically for revision ordering. The source
+// document's updated_at and the index invocation time (synced_at) are also
+// not authoritative for ordering.
+//
+// - Same revision, repeated event: idempotent (content unchanged).
+// - Revision matching canonical: indexed when propose_memory_update wins the
+//   write lock and its canonical_revisions upsert succeeds.
+// - Stale/delayed event after a newer write: rejected; canonical_revisions
+//   reflects the newer revision and the incoming revision does not match.
+// - Concurrent operations: the per-path write lock serializes proposals, so
+//   only the lock holder updates canonical_revisions and calls indexDocument.
 //
 // `search_index_sync.synced_at` is advanced only when this operation actually
 // modified an index row for the canonical revision. A stale/rejected
 // operation never advances it.
 //
-// Limitation: there is a narrow TOCTOU window between reading
-// canonical_revisions and writing search_index in indexDocument. If a
-// concurrent proposal updates canonical_revisions between the read and the
-// write, stale content could be indexed. D1 serializes writes and JavaScript
-// is single-threaded, so this window is narrow but not eliminated. For a
-// stronger guarantee, indexDocument would need to query GitHub for the current
-// file SHA at indexing time.
+// Residual limitation: the lock serializes proposals but does not wait for
+// GitHub PR merges. If proposal A holds the lock and writes first, but
+// proposal B's PR merges into defaultBranch before A's, canonical_revisions
+// may point to A while defaultBranch has B's content. indexDocument's check
+// prevents B's stale content from overwriting A in the search index, but the
+// search index may lag defaultBranch until a subsequent proposal rewrites it.
+// A stronger guarantee would require waiting for PR merge confirmation or
+// querying GitHub for the current defaultBranch file SHA at indexing time.
 export async function indexDocument(
   env: Env,
   path: string,

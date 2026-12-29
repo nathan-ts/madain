@@ -96,6 +96,9 @@ function makeDb(
   // (preserves pre-existing behavior for tests that don't use it).
   let canonicalRevision: string | null | undefined = opts.canonicalRevision;
   let canonicalUpdatedAt: string | null | undefined = opts.canonicalUpdatedAt;
+  // Write lock state for testing canonical_revisions concurrency.
+  let writeLockHolder: string | null = null;
+  let writeLockExpiresAt: string | null = null;
   return {
     calls,
     prepare: (sql: string) => {
@@ -116,6 +119,20 @@ function makeDb(
           if (sql.includes("INSERT INTO audit_log")) {
             return { success: true, meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO write_locks")) {
+            // Conditional lock acquisition: only succeed if no unexpired
+            // lock exists for this path.
+            const now = params[4] as string; // WHERE expires_at < now
+            if (
+              writeLockHolder === null ||
+              new Date(writeLockExpiresAt ?? "") < new Date(now)
+            ) {
+              writeLockHolder = params[1] as string;
+              writeLockExpiresAt = params[3] as string;
+              return { success: true, meta: { changes: 1 } };
+            }
+            return { success: true, meta: { changes: 0 } };
+          }
           if (sql.includes("INSERT INTO canonical_revisions")) {
             // If canonical_revisions behavior is not configured, return
             // changes: 0 (old behavior, indexDocument is skipped).
@@ -134,6 +151,14 @@ function makeDb(
               return { success: true, meta: { changes: 1 } };
             }
             return { success: true, meta: { changes: 0 } };
+          }
+          if (sql.includes("DELETE FROM write_locks")) {
+            // Release lock only if holder matches.
+            if (writeLockHolder !== null && writeLockHolder === params[1]) {
+              writeLockHolder = null;
+              writeLockExpiresAt = null;
+            }
+            return { success: true, meta: { changes: 1 } };
           }
           return { success: true, meta: { changes: 0 } };
         },

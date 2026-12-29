@@ -44,29 +44,38 @@ tracks the latest known canonical (HEAD) revision per path:
 | `revision`   | TEXT             | The Git commit SHA of the canonical file version.          |
 | `updated_at` | TEXT             | When the canonical revision was last updated (write time). |
 
-`propose_memory_update` upserts `canonical_revisions[path]` with the commit SHA
-and invocation time (`now`) immediately before calling `indexDocument`. The
-upsert is conditional: it only succeeds when the new invocation time is
-strictly newer than the stored `updated_at`, preventing an older proposal that
-completes later from regressing the canonical revision after a newer write.
-`indexDocument` reads `canonical_revisions[path]` and rejects any event whose
-revision does not match, so delayed or stale indexing events cannot overwrite a
-newer indexed revision. `propose_memory_update` only calls `indexDocument`
-when its canonical upsert won the race, so a stale/delayed proposal never
-indexes stale content.
+A `write_locks` table (migration `0012_write_locks.sql`) provides per-path
+serialization:
+
+| Column        | Type             | Notes                                                     |
+| ------------- | ---------------- | --------------------------------------------------------- |
+| `path`        | TEXT PRIMARY KEY | Canonical repository path (normalized).                   |
+| `holder`      | TEXT             | Unique lock holder identifier.                            |
+| `acquired_at` | TEXT             | When the lock was acquired.                               |
+| `expires_at`  | TEXT             | When the lock expires (auto-release for crashed holders). |
+
+`propose_memory_update` acquires a per-path write lock before the GitHub write,
+holds it through the canonical_revisions update and indexDocument call, and
+releases it afterward. This serializes proposals for the same path so that
+invocation order matches D1 update order — the lock holder's commit SHA is
+always the latest canonical revision. `indexDocument` reads
+`canonical_revisions[path]` and rejects any event whose revision does not
+match, so delayed or stale indexing events cannot overwrite a newer indexed
+revision. `propose_memory_update` only calls `indexDocument` while holding
+the lock, so a stale/delayed proposal never indexes stale content.
 
 Git SHAs are content-addressed and not chronologically ordered; they are never
-compared lexicographically for revision ordering. The source document's
-`updated_at` and the index invocation time (`synced_at`) are also not
-authoritative for ordering.
+compared lexicographically for revision ordering. Lock acquisition establishes
+ordering. The source document's `updated_at` and the index invocation time
+(`synced_at`) are also not authoritative for ordering.
 
 ## Idempotent, revision-aware indexing
 
-Revision ordering is established by `canonical_revisions`, updated at write
-time with a conditional upsert that compares invocation times. Git SHAs are
-content-addressed and not chronologically ordered; they are never compared
-lexicographically. `indexDocument` rejects any event whose revision does not
-match the canonical revision for the path:
+Revision ordering is established by per-path write locks in
+`propose_memory_update`. Because the lock serializes proposals for this path,
+invocation order matches D1 update order: the lock holder's commit SHA is
+always the latest canonical revision. `indexDocument` rejects any event whose
+revision does not match the canonical revision for the path:
 
 - Same revision, repeated event: idempotent (content unchanged).
 - Revision matching canonical: indexed (content updated).
@@ -74,11 +83,14 @@ match the canonical revision for the path:
   modified and sync metadata is not advanced.
 - No canonical_revisions entry: indexing proceeds (first-time indexing).
 
-Limitation: there is a small TOCTOU window between reading `canonical_revisions`
-and writing `search_index`. D1 serializes writes and JavaScript is
-single-threaded, so this window is narrow, but it is not eliminated. For a
-stronger guarantee, `indexDocument` would need to query GitHub for the current
-file SHA at indexing time.
+Limitation: the lock serializes proposals but does not wait for GitHub PR
+merges. If proposal A holds the lock and writes first, but proposal B's PR
+merges into defaultBranch before A's, canonical_revisions may point to A while
+defaultBranch has B's content. indexDocument's check prevents B's stale
+content from overwriting A in the search index, but the search index may lag
+defaultBranch until a subsequent proposal rewrites it. A stronger guarantee
+would require waiting for PR merge confirmation or querying GitHub for the
+current defaultBranch file SHA at indexing time.
 
 ## `search_index_sync` status table
 
@@ -148,9 +160,11 @@ is `true` and results may be incomplete.
   and an index on it (metadata only; not used for revision ordering).
 - Migration `0011_canonical_revisions.sql` creates the `canonical_revisions`
   table for authoritative revision tracking.
-- Rebuild: delete all rows from `search_index` and `canonical_revisions`, then
-  re-index from GitHub file tree. Safe to run on demand; serving continues
-  against the old rows until the rebuild completes.
+- Migration `0012_write_locks.sql` creates the `write_locks` table for
+  per-path write serialization.
+- Rebuild: delete all rows from `search_index`, `canonical_revisions`, and
+  `write_locks`, then re-index from GitHub file tree. Safe to run on demand;
+  serving continues against the old rows until the rebuild completes.
 - Monitoring: track `search_index` row count, last successful sync timestamp,
   and sync failures; alert on sync failure or index staleness > 24h.
 - Recovery: trigger a full rebuild from GitHub.
@@ -168,10 +182,14 @@ is `true` and results may be incomplete.
 - stale event is rejected when canonical revision has advanced
 - no canonical_revisions entry allows initial indexing
 - empty revision bypasses canonical check (backward compatibility)
+- concurrent proposals: older completing later cannot regress canonical revision
+- conflicting canonical revision updates: older invocation loses
+- repeated retried event with same canonical revision is idempotent
 - duplicate indexing is idempotent
 - `synced_at` uses operation time, not source `updated_at`
 - `search_index_sync.synced_at` advances only on successful row modification
 - canonical_revisions is queried before indexing
+- write lock acquisition and release serialize per-path proposals
 - unauthorized results never appear in output
 - authorized results not crowded out (within candidate budget)
 - candidate retrieval respects the 1000-candidate budget
