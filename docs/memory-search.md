@@ -45,10 +45,15 @@ tracks the latest known canonical (HEAD) revision per path:
 | `updated_at` | TEXT             | When the canonical revision was last updated (write time). |
 
 `propose_memory_update` upserts `canonical_revisions[path]` with the commit SHA
-immediately before calling `indexDocument`. `indexDocument` reads
-`canonical_revisions[path]` and rejects any event whose revision does not
-match, so delayed or stale indexing events cannot overwrite a newer indexed
-revision.
+and invocation time (`now`) immediately before calling `indexDocument`. The
+upsert is conditional: it only succeeds when the new invocation time is
+strictly newer than the stored `updated_at`, preventing an older proposal that
+completes later from regressing the canonical revision after a newer write.
+`indexDocument` reads `canonical_revisions[path]` and rejects any event whose
+revision does not match, so delayed or stale indexing events cannot overwrite a
+newer indexed revision. `propose_memory_update` only calls `indexDocument`
+when its canonical upsert won the race, so a stale/delayed proposal never
+indexes stale content.
 
 Git SHAs are content-addressed and not chronologically ordered; they are never
 compared lexicographically for revision ordering. The source document's
@@ -58,8 +63,10 @@ authoritative for ordering.
 ## Idempotent, revision-aware indexing
 
 Revision ordering is established by `canonical_revisions`, updated at write
-time. `indexDocument` rejects any event whose revision does not match the
-canonical revision for the path:
+time with a conditional upsert that compares invocation times. Git SHAs are
+content-addressed and not chronologically ordered; they are never compared
+lexicographically. `indexDocument` rejects any event whose revision does not
+match the canonical revision for the path:
 
 - Same revision, repeated event: idempotent (content unchanged).
 - Revision matching canonical: indexed (content updated).

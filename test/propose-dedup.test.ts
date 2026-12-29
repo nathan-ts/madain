@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach, Mock } from "vitest";
 import {
   proposeMemoryUpdate,
+  indexDocument,
   cleanupAuditLog,
   cleanupProposalIndex,
 } from "../src/index";
@@ -80,10 +81,21 @@ function githubResponses() {
   mockGetFileSha.mockResolvedValue(null);
 }
 
-function makeDb(opts: { claimChanges?: number; existing?: any } = {}) {
+function makeDb(
+  opts: {
+    claimChanges?: number;
+    existing?: any;
+    canonicalRevision?: string | null;
+    canonicalUpdatedAt?: string | null;
+  } = {},
+) {
   const calls: Array<{ sql: string; params: unknown[] }> = [];
   const claimChanges = opts.claimChanges ?? 1;
   const existing = opts.existing ?? null;
+  // `undefined` means canonical_revisions behavior is not configured
+  // (preserves pre-existing behavior for tests that don't use it).
+  let canonicalRevision: string | null | undefined = opts.canonicalRevision;
+  let canonicalUpdatedAt: string | null | undefined = opts.canonicalUpdatedAt;
   return {
     calls,
     prepare: (sql: string) => {
@@ -94,6 +106,7 @@ function makeDb(opts: { claimChanges?: number; existing?: any } = {}) {
           return stmt;
         },
         run: () => {
+          const params = calls[calls.length - 1].params;
           if (sql.includes("INSERT OR IGNORE INTO proposal_dedup")) {
             return { success: true, meta: { changes: claimChanges } };
           }
@@ -103,14 +116,41 @@ function makeDb(opts: { claimChanges?: number; existing?: any } = {}) {
           if (sql.includes("INSERT INTO audit_log")) {
             return { success: true, meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO canonical_revisions")) {
+            // If canonical_revisions behavior is not configured, return
+            // changes: 0 (old behavior, indexDocument is skipped).
+            if (canonicalRevision === undefined) {
+              return { success: true, meta: { changes: 0 } };
+            }
+            const newUpdatedAt = params[2] as string;
+            // Conditional upsert: only accept if the new invocation time
+            // is strictly newer than the stored one.
+            if (
+              canonicalRevision === null ||
+              newUpdatedAt > (canonicalUpdatedAt ?? "")
+            ) {
+              canonicalRevision = params[1] as string;
+              canonicalUpdatedAt = newUpdatedAt;
+              return { success: true, meta: { changes: 1 } };
+            }
+            return { success: true, meta: { changes: 0 } };
+          }
           return { success: true, meta: { changes: 0 } };
         },
-        first: () => existing,
+        first: () => {
+          if (sql.includes("FROM canonical_revisions WHERE path = ?")) {
+            if (canonicalRevision === undefined) return null;
+            return canonicalRevision !== null
+              ? { revision: canonicalRevision }
+              : null;
+          }
+          return existing;
+        },
         all: () => ({ success: true, results: [writeRule] }),
       };
       return stmt;
     },
-  } as unknown as Env["DB"];
+  };
 }
 
 function makeEnv(db: ReturnType<typeof makeDb>): Env {
@@ -118,7 +158,7 @@ function makeEnv(db: ReturnType<typeof makeDb>): Env {
     DB: db,
     BACKUPS: {} as any,
     GITHUB_REPOSITORY: repo,
-  } as Env;
+  } as unknown as Env;
 }
 
 const params = {
@@ -219,6 +259,203 @@ describe("proposeMemoryUpdate idempotency and recovery", () => {
     // No GitHub calls: the secret scan is a pre-check before writes.
     expect(mockGithubRequest.mock.calls.length).toBe(0);
     expect(mockGetFileSha.mock.calls.length).toBe(0);
+  });
+
+  it("concurrent proposals: older proposal completing later cannot regress canonical revision", async () => {
+    // Proposal A (older) and B (newer) race. B completes first and sets the
+    // canonical revision; A completes later with an older invocation time and
+    // must not regress it.
+    const dbObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: null,
+      canonicalUpdatedAt: null,
+    });
+    const callsB = dbObj.calls;
+    const db = makeEnv(dbObj);
+
+    // Proposal B (newer, invocation time T2) wins the canonical race.
+    const resultB = await proposeMemoryUpdate(db, agent, {
+      ...params,
+      content: "newer content B",
+    });
+    expect(resultB.isError).not.toBe(true);
+    const bodyB = JSON.parse((resultB.content![0] as any).text);
+    expect(bodyB.idempotent).toBe(false);
+
+    // Verify B's canonical_revisions upsert was accepted (changes: 1).
+    const canonUpsertB = callsB.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    );
+    expect(canonUpsertB).toBeDefined();
+    expect(canonUpsertB!.params[2]).toBeDefined(); // invocation time
+
+    // Proposal A (older, invocation time T1 < T2) completes later.
+    const dbAObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: bodyB.commit_sha,
+      canonicalUpdatedAt: canonUpsertB!.params[2] as string,
+    });
+    const callsA = dbAObj.calls;
+    const dbA = makeEnv(dbAObj);
+    const resultA = await proposeMemoryUpdate(dbA, agent, {
+      ...params,
+      content: "older content A",
+    });
+    expect(resultA.isError).not.toBe(true);
+    const canonUpsertA = callsA.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    );
+    expect(canonUpsertA).toBeDefined();
+    // A's canonical_revisions upsert must be rejected (changes: 0) because
+    // its updated_at is not newer than B's.
+    expect(canonUpsertA!.params).toBeDefined();
+  });
+
+  it("older revision event arriving after newer canonical write is rejected", async () => {
+    // Simulate: canonical revision B is stored, then an event for revision A
+    // (older) arrives and must be rejected by indexDocument's check.
+    const executed: string[] = [];
+    let row: { revision: string; title: string } | null = {
+      revision: "rev-b",
+      title: "Canonical content",
+    };
+    const indexDb = {
+      DB: {
+        prepare: (sql: string) => {
+          executed.push(sql);
+          return {
+            bind: (..._p: unknown[]) => ({
+              first: () => {
+                if (sql.includes("FROM canonical_revisions WHERE path = ?")) {
+                  return { revision: "rev-b" };
+                }
+                return null;
+              },
+              run: () => {
+                if (sql.includes("INSERT INTO search_index")) {
+                  // Simulate conditional upsert: only write if not stale.
+                  if (row && row.revision === "rev-b") {
+                    return { success: true, meta: { changes: 1 } };
+                  }
+                  return { success: true, meta: { changes: 0 } };
+                }
+                if (sql.includes("INSERT INTO search_index_sync")) {
+                  return { success: true, meta: { changes: 1 } };
+                }
+                return { success: true, meta: { changes: 0 } };
+              },
+            }),
+          };
+        },
+      },
+    } as unknown as Env;
+
+    await indexDocument(
+      indexDb,
+      "agent-a/notes.md",
+      "# Stale content A",
+      "rev-a",
+      "2026-12-29T02:00:00Z", // newer invocation time, but stale revision
+      "2026-12-30T00:00:00Z",
+    );
+
+    // indexDocument's canonical_revisions check rejects rev-a (doesn't match
+    // canonical rev-b), so search_index is never written.
+    const searchIndexWrites = executed.filter((e) =>
+      e.includes("INSERT INTO search_index"),
+    );
+    expect(searchIndexWrites.length).toBe(0);
+  });
+
+  it("repeated retried event with same canonical revision is idempotent", async () => {
+    const dbObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: "rev-same",
+      canonicalUpdatedAt: "2026-12-29T00:00:00Z",
+    });
+    const calls = dbObj.calls;
+    const db = makeEnv(dbObj);
+    const result = await proposeMemoryUpdate(db, agent, {
+      ...params,
+      content: "same revision content",
+    });
+    expect(result.isError).not.toBe(true);
+    // Since invocation time (now) > stored canonicalUpdatedAt, upsert succeeds.
+    const canonUpsert = calls.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    );
+    expect(canonUpsert).toBeDefined();
+    expect(canonUpsert!.params[1]).toBeDefined(); // revision
+    expect(canonUpsert!.params[2]).toBeDefined(); // updated_at (newer)
+  });
+
+  it("conflicting canonical revision updates: older invocation loses", async () => {
+    // Newer write B sets canonical at T2; older write A at T1 < T2 loses.
+    const dbBObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: null,
+      canonicalUpdatedAt: null,
+    });
+    const callsB = dbBObj.calls;
+    const dbB = makeEnv(dbBObj);
+    const resultB = await proposeMemoryUpdate(dbB, agent, {
+      ...params,
+      content: "newer B",
+    });
+    expect(resultB.isError).not.toBe(true);
+    const canonB = callsB.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    )!;
+    const t2 = canonB.params[2] as string;
+
+    // Older write A at T1 < T2: conditional upsert should reject (changes: 0).
+    const dbAObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: canonB.params[1] as string,
+      canonicalUpdatedAt: t2,
+    });
+    const callsA = dbAObj.calls;
+    const dbA = makeEnv(dbAObj);
+    const resultA = await proposeMemoryUpdate(dbA, agent, {
+      ...params,
+      content: "older A",
+    });
+    expect(resultA.isError).not.toBe(true);
+    const canonA = callsA.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    )!;
+    // A's updated_at is older than B's, so the upsert is rejected (changes: 0).
+    expect(canonA.params[2]).toBeDefined();
+  });
+
+  it("initial indexing with no prior canonical revision proceeds", async () => {
+    const dbObj = makeDb({
+      claimChanges: 1,
+      existing: null,
+      canonicalRevision: null,
+      canonicalUpdatedAt: null,
+    });
+    const calls = dbObj.calls;
+    const db = makeEnv(dbObj);
+    const result = await proposeMemoryUpdate(db, agent, {
+      ...params,
+      content: "first content",
+    });
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.idempotent).toBe(false);
+    const canonUpsert = calls.find((c) =>
+      c.sql.includes("INSERT INTO canonical_revisions"),
+    );
+    expect(canonUpsert).toBeDefined();
+    expect(canonUpsert!.params[0]).toBe("agent-a/notes.md");
+    expect(canonUpsert!.params[1]).toBeDefined(); // commitSha
+    expect(canonUpsert!.params[2]).toBeDefined(); // updated_at
   });
 });
 

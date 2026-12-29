@@ -666,22 +666,41 @@ export async function proposeMemoryUpdate(
       commitSha ?? undefined,
       authorization.matchedRuleIds,
     );
-    // Record the canonical revision before indexing. indexDocument checks that
-    // the incoming revision still matches the canonical revision, so delayed or
-    // stale indexing events are rejected and cannot overwrite a newer indexed
-    // revision. Best-effort: a failure here does not fail the proposal.
+    // Record the canonical revision before indexing. The upsert is
+    // conditional on the invocation time (`now`) being strictly newer than the
+    // stored `updated_at`, so an older proposal that completes later cannot
+    // regress the canonical revision after a newer write. indexDocument is
+    // only called when this proposal won the canonical revision race, so a
+    // stale/delayed proposal never indexes stale content.
+    //
+    // Git SHAs are content-addressed and not chronologically ordered; they are
+    // never compared lexicographically. Revision ordering is established by
+    // invocation time (`now`), which is monotonically increasing for proposals
+    // handled by the same D1 instance. The source document's updated_at is not
+    // used for ordering.
+    //
+    // Limitation: there is a narrow TOCTOU window between the canonical
+    // revisions upsert and the indexDocument call. If a concurrent proposal
+    // with a later invocation time updates canonical_revisions between the two,
+    // indexDocument's own canonical_revisions check (see below) rejects the
+    // stale event. D1 serializes writes and JavaScript is single-threaded, so
+    // this window is narrow but not eliminated.
     if (commitSha) {
-      await env.DB.prepare(
+      const canonResult = await env.DB.prepare(
         `INSERT INTO canonical_revisions (path, revision, updated_at)
          VALUES (?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET
            revision = excluded.revision,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at
+         WHERE excluded.updated_at > canonical_revisions.updated_at`,
       )
         .bind(canonical, commitSha, now)
         .run();
+      const canonUpdated = canonResult.meta?.changes ?? 0 > 0;
+      if (canonUpdated) {
+        await indexDocument(env, canonical, content, commitSha, now);
+      }
     }
-    await indexDocument(env, canonical, content, commitSha ?? "", now);
     return {
       content: [
         {
@@ -731,33 +750,42 @@ export function buildSearchTerms(title: string, content: string): string {
 // Best-effort index sync: never fail a proposal because indexing failed.
 //
 // Revision ordering is established by the canonical_revisions table, which is
-// updated at write time in propose_memory_update with the Git commit SHA of
-// the canonical file version. indexDocument rejects any event whose revision
-// does not match the canonical revision for the path, so delayed or stale
-// indexing events cannot overwrite a newer indexed revision.
+// updated at write time in propose_memory_update using a conditional upsert:
+// the invocation time (`now`) must be strictly newer than the stored
+// `updated_at`. This prevents an older proposal that completes later from
+// regressing the canonical revision after a newer write. propose_memory_update
+// only calls indexDocument when its canonical_revisions upsert won the race,
+// so a stale/delayed proposal never indexes stale content. indexDocument's own
+// canonical_revisions check (below) is defense-in-depth for any other caller.
 //
 // Git SHAs are content-addressed and not chronologically ordered; they are
-// never compared lexicographically for revision ordering. The source
-// document's updated_at and the index invocation time (synced_at) are also
-// not authoritative for ordering.
+// never compared lexicographically for revision ordering. Revision ordering is
+// established by invocation time (`now`), which is monotonically increasing
+// for proposals handled by the same D1 instance. The source document's
+// updated_at and the index invocation time (synced_at) are also not
+// authoritative for ordering.
 //
 // - Same revision, repeated event: idempotent (content unchanged).
-// - New revision: indexed when its commit SHA matches the canonical revision.
+// - Revision matching canonical: indexed when propose_memory_update wins the
+//   canonical revision race.
 // - Stale/delayed event after a newer write: rejected; canonical_revisions
 //   reflects the newer revision and the incoming revision does not match.
-// - Concurrent operations: D1 serializes writes; the canonical_revisions check
-//   happens before the index write, so only the event matching the canonical
-//   revision at check time proceeds.
+// - Concurrent operations: D1 serializes writes. The conditional upsert in
+//   propose_memory_update ensures only the latest invocation updates the
+//   canonical revision; indexDocument's check rejects any stale event that
+//   slips through.
 //
 // `search_index_sync.synced_at` is advanced only when this operation actually
 // modified an index row for the canonical revision. A stale/rejected
 // operation never advances it.
 //
-// Limitation: there is a small TOCTOU window between reading
-// canonical_revisions and writing search_index. D1 serializes writes and
-// JavaScript is single-threaded, so this window is narrow, but it is not
-// eliminated. For a stronger guarantee, indexDocument would need to query
-// GitHub for the current file SHA at indexing time.
+// Limitation: there is a narrow TOCTOU window between reading
+// canonical_revisions and writing search_index in indexDocument. If a
+// concurrent proposal updates canonical_revisions between the read and the
+// write, stale content could be indexed. D1 serializes writes and JavaScript
+// is single-threaded, so this window is narrow but not eliminated. For a
+// stronger guarantee, indexDocument would need to query GitHub for the current
+// file SHA at indexing time.
 export async function indexDocument(
   env: Env,
   path: string,
