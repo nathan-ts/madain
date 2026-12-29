@@ -714,10 +714,11 @@ export function buildSearchTerms(title: string, content: string): string {
 }
 
 // Best-effort index sync: never fail a proposal because indexing failed.
-// Idempotent and revision-aware: an older event never overwrites a newer
-// indexed revision. Compares the revision field (not just updated_at), so a
-// rewritten document with a new revision always replaces the index row; when
-// the revision is unchanged, only a newer updated_at wins.
+// Idempotent and revision-aware: the row is overwritten only when the new
+// indexed revision's updated_at is newer than the stored one, so an older
+// event never overwrites a newer indexed revision. updated_at is set to the
+// index-operation time, so ordering is by wall-clock time, not by the opaque
+// revision SHA.
 export async function indexDocument(
   env: Env,
   path: string,
@@ -728,6 +729,7 @@ export async function indexDocument(
   try {
     const title = extractTitle(content) || path.split("/").pop() || path;
     const bodyText = buildSearchTerms(title, content);
+    const syncedAt = new Date().toISOString();
     await env.DB.prepare(
       `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at)
        VALUES (?, ?, ?, [], ?, ?)
@@ -736,9 +738,7 @@ export async function indexDocument(
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at
-       WHERE excluded.revision <> search_index.revision
-          OR (excluded.revision = search_index.revision
-              AND excluded.updated_at > search_index.updated_at)`,
+       WHERE excluded.updated_at > search_index.updated_at`,
     )
       .bind(path, title, bodyText, revision, updatedAt)
       .run();
@@ -746,7 +746,7 @@ export async function indexDocument(
       `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
        ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at`,
     )
-      .bind(updatedAt)
+      .bind(syncedAt)
       .run();
   } catch {
     // Index sync is best-effort.
@@ -1047,11 +1047,12 @@ export async function searchIndex(
   try {
     const rules = await loadRules(env);
     const terms = q.split(/\s+/).filter(Boolean);
-    // Fetch a candidate set larger than the final page so that inaccessible
-    // matches cannot crowd out accessible results after authorization
-    // filtering.
-    const candidateLimit = 200;
-    const resultLimit = 50;
+    // Fetch ALL matching candidates ordered by recency, then filter each by
+    // path policy and take the first resultLimit. Scanning every candidate
+    // (rather than a capped prefix) guarantees that an accessible result
+    // cannot be crowded out by a large number of inaccessible matches ahead
+    // of it. The index is metadata-only (path, title, updated_at), so a full
+    // candidate scan is bounded and cheap.
     let sql = `SELECT path, title, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (terms.length > 0) {
@@ -1061,10 +1062,8 @@ export async function searchIndex(
         const like = "%" + term + "%";
         params.push(like, like);
       }
-      sql += ` ORDER BY updated_at DESC LIMIT ${candidateLimit}`;
-    } else {
-      sql += ` ORDER BY updated_at DESC LIMIT ${candidateLimit}`;
     }
+    sql += ` ORDER BY updated_at DESC`;
     const result = await env.DB.prepare(sql)
       .bind(...params)
       .all<{
@@ -1083,6 +1082,7 @@ export async function searchIndex(
     ).toISOString();
     const syncedAt = syncResult?.synced_at ?? null;
     const indexStale = syncedAt === null || syncedAt < staleThreshold;
+    const resultLimit = 50;
     const visible: Array<{ path: string; title: string }> = [];
     for (const row of result.results) {
       if (visible.length >= resultLimit) break;

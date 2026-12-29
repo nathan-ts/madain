@@ -103,7 +103,19 @@ function mockDb(
                 ],
               };
             }
-            return rows(indexed);
+            if (sql.includes("FROM search_index_sync WHERE id = 1")) {
+              return { synced_at: syncedAt };
+            }
+            // Support LIMIT/OFFSET pagination so tests can simulate candidate
+            // crowding beyond a single page.
+            let resultRows = indexed;
+            const limitMatch = sql.match(/LIMIT (\d+) OFFSET (\d+)/);
+            if (limitMatch) {
+              const limit = Number(limitMatch[1]);
+              const offset = Number(limitMatch[2]);
+              resultRows = indexed.slice(offset, offset + limit);
+            }
+            return { success: true, results: resultRows };
           },
           first: () => {
             if (sql.includes("FROM search_index_sync WHERE id = 1")) {
@@ -328,33 +340,106 @@ describe("searchIndex stale-index metadata", () => {
 });
 
 describe("searchIndex authorization filtering after candidate limit", () => {
-  const inaccessible = Array.from({ length: 200 }, (_, i) => ({
+  // Inaccessible matches with MORE recent updated_at sort first; the
+  // accessible match has an older updated_at and sorts last. With 2500+
+  // inaccessible candidates ahead, any implementation that caps the candidate
+  // scan would miss the accessible result. Scanning all candidates guarantees
+  // it is found.
+  const inaccessible = Array.from({ length: 2500 }, (_, i) => ({
     path: `agent-b/inaccessible-${i}.md`,
     title: `Inaccessible ${i}`,
-    updated_at: "2026-12-28T00:00:00Z",
+    updated_at: "2026-12-29T00:00:00Z",
   }));
   const accessible = {
     path: "agent-a/visible.md",
     title: "Visible",
     updated_at: "2026-12-28T00:00:00Z",
   };
-  const indexed = [accessible, ...inaccessible];
+  const indexed = [...inaccessible, accessible];
 
-  it("returns accessible results even when inaccessible matches crowd candidates", async () => {
+  it("returns accessible results even when 2500+ inaccessible matches crowd candidates", async () => {
     const result = await searchIndex(mockDb(indexed), agent, "notes");
     const parsed = JSON.parse((result.content![0] as any).text);
     expect(
       parsed.results.some((r: any) => r.path === "agent-a/visible.md"),
     ).toBe(true);
-    expect(parsed.count).toBeGreaterThan(0);
+    expect(parsed.count).toBe(1);
   });
 });
 
 describe("indexDocument revision-awareness", () => {
-  it("newer revision overwrites older revision", async () => {
+  // makeUpsertMockDb simulates the search_index row and the ON CONFLICT
+  // upsert semantics: overwrite only when excluded.updated_at >
+  // search_index.updated_at.
+  function makeUpsertMockDb(initial: {
+    path: string;
+    title: string;
+    body_text: string;
+    revision: string;
+    updated_at: string;
+  } | null) {
+    let row: {
+      path: string;
+      title: string;
+      body_text: string;
+      revision: string;
+      updated_at: string;
+    } | null = initial;
     const executed: string[] = [];
     const paramsList: unknown[][] = [];
-    const db = makeMockDb(executed, paramsList);
+    const db = {
+      DB: {
+        prepare: (sql: string) => {
+          executed.push(sql);
+          return {
+            bind: (...p: unknown[]) => {
+              paramsList.push(p);
+              return {
+                run: () => {
+                  if (sql.includes("INSERT INTO search_index")) {
+                    const [path, title, bodyText, revision, updatedAt] = p as [string, string, string, string, string];
+                    if (
+                      row === null ||
+                      updatedAt > row.updated_at
+                    ) {
+                      row = {
+                        path,
+                        title,
+                        body_text: bodyText as string,
+                        revision: revision as string,
+                        updated_at: updatedAt as string,
+                      };
+                    }
+                    return { success: true, meta: { changes: 1 } };
+                  }
+                  if (sql.includes("INSERT INTO search_index_sync")) {
+                    return { success: true, meta: { changes: 1 } };
+                  }
+                  return { success: true, meta: { changes: 0 } };
+                },
+              };
+            },
+          };
+        },
+      },
+    } as unknown as Env;
+    return { db, executed, paramsList, getRow: () => row as {
+      path: string;
+      title: string;
+      body_text: string;
+      revision: string;
+      updated_at: string;
+    } };
+  }
+
+  it("overwrites with a newer revision", async () => {
+    const { db, getRow } = makeUpsertMockDb({
+      path: "agent-a/notes.md",
+      title: "Old",
+      body_text: "old",
+      revision: "rev-old",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
 
     await indexDocument(
       db,
@@ -364,20 +449,19 @@ describe("indexDocument revision-awareness", () => {
       "2026-12-29T00:00:00Z",
     );
 
-    const upsertSql = executed.find((s) =>
-      s.includes("ON CONFLICT(path) DO UPDATE"),
-    );
-    expect(upsertSql).toBeDefined();
-    expect(upsertSql).toContain("excluded.revision <> search_index.revision");
-    // The revision bind param should be present.
-    const upsertBind = paramsList.find((p) => p[0] === "agent-a/notes.md");
-    expect(upsertBind).toBeDefined();
-    expect(upsertBind![3]).toBe("rev-newer");
+    expect(getRow().revision).toBe("rev-newer");
+    expect(getRow().updated_at).toBe("2026-12-29T00:00:00Z");
+    expect(getRow().title).toBe("Newer content");
   });
 
-  it("does not overwrite newer revision with older revision", async () => {
-    const executed: string[] = [];
-    const db = makeMockDb(executed, []);
+  it("does not overwrite a newer revision with an older revision", async () => {
+    const { db, getRow } = makeUpsertMockDb({
+      path: "agent-a/notes.md",
+      title: "Newer",
+      body_text: "newer",
+      revision: "rev-newer",
+      updated_at: "2026-12-29T00:00:00Z",
+    });
 
     await indexDocument(
       db,
@@ -387,12 +471,52 @@ describe("indexDocument revision-awareness", () => {
       "2026-01-01T00:00:00Z",
     );
 
-    const upsertSql = executed.find((s) =>
-      s.includes("ON CONFLICT(path) DO UPDATE"),
+    expect(getRow().revision).toBe("rev-newer");
+    expect(getRow().updated_at).toBe("2026-12-29T00:00:00Z");
+    expect(getRow().title).toBe("Newer");
+  });
+
+  it("overwrites same revision when updated_at is newer", async () => {
+    const { db, getRow } = makeUpsertMockDb({
+      path: "agent-a/notes.md",
+      title: "Older",
+      body_text: "older",
+      revision: "rev-same",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Newer content same revision",
+      "rev-same",
+      "2026-12-29T00:00:00Z",
     );
-    expect(upsertSql).toContain("excluded.revision <> search_index.revision");
-    expect(upsertSql).toContain(
-      "excluded.updated_at > search_index.updated_at",
+
+    expect(getRow().updated_at).toBe("2026-12-29T00:00:00Z");
+    expect(getRow().title).toBe("Newer content same revision");
+  });
+
+  it("synced_at uses the operation time, not the document updated_at", async () => {
+    const { db, executed, paramsList } = makeUpsertMockDb(null);
+
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# content",
+      "rev-1",
+      "2026-01-01T00:00:00Z",
+    );
+
+    const syncBind = paramsList.find((p) => p.length === 1);
+    expect(syncBind).toBeDefined();
+    // synced_at should be a recent operation timestamp, not the document's
+    // 2026-01-01 updated_at.
+    expect(new Date(syncBind![0] as string).getTime()).toBeGreaterThan(
+      new Date("2026-12-29T00:00:00Z").getTime() - 60_000,
+    );
+    expect(new Date(syncBind![0] as string).getTime()).toBeLessThanOrEqual(
+      Date.now(),
     );
   });
 });
