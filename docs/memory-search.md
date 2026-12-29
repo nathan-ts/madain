@@ -3,9 +3,10 @@
 ## Status
 
 Designed. Implementation is in progress: the `search_index` table schema
-(migrations `0009_search_index.sql` and `0010_search_index_sync_time.sql`)
-and the `memory_search` MCP tool are defined below. Index synchronization,
-reconciliation/rebuild, and the full evaluation corpus remain follow-up work.
+(migrations `0009_search_index.sql`, `0010_search_index_sync_time.sql`, and
+`0011_canonical_revisions.sql`) and the `memory_search` MCP tool are defined
+below. Index synchronization, reconciliation/rebuild, and the full evaluation
+corpus remain follow-up work.
 
 ## Purpose
 
@@ -27,31 +28,57 @@ Each indexed row represents one Markdown document:
 | `tags_json`  | TEXT             | JSON array of frontmatter tags, defaults `[]`.                                                       |
 | `revision`   | TEXT             | Source revision: the file's Git base SHA at index time.                                              |
 | `updated_at` | TEXT             | Source document timestamp (from GitHub). NOT used for revision ordering.                             |
-| `synced_at`  | TEXT             | Index-operation time: when this row was last indexed. Used for all ordering/overwrite decisions.     |
+| `synced_at`  | TEXT             | Index-operation time: when this row was last indexed. Metadata only; NOT used for revision ordering. |
 
 `path` is unique so a document is indexed at most once; re-indexing overwrites
-the existing row (idempotent, revision-aware by `synced_at`).
+the existing row (idempotent, revision-aware via `canonical_revisions`).
+
+## Canonical revision tracking
+
+A separate `canonical_revisions` table (migration `0011_canonical_revisions.sql`)
+tracks the latest known canonical (HEAD) revision per path:
+
+| Column       | Type             | Notes                                                                                                |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------- |
+| `path`       | TEXT PRIMARY KEY | Canonical repository path (normalized).                                                              |
+| `revision`   | TEXT             | The Git commit SHA of the canonical file version.                                                    |
+| `updated_at` | TEXT             | When the canonical revision was last updated (write time).                                           |
+
+`propose_memory_update` upserts `canonical_revisions[path]` with the commit SHA
+immediately before calling `indexDocument`. `indexDocument` reads
+`canonical_revisions[path]` and rejects any event whose revision does not
+match, so delayed or stale indexing events cannot overwrite a newer indexed
+revision.
+
+Git SHAs are content-addressed and not chronologically ordered; they are never
+compared lexicographically for revision ordering. The source document's
+`updated_at` and the index invocation time (`synced_at`) are also not
+authoritative for ordering.
 
 ## Idempotent, revision-aware indexing
 
-`INSERT ... ON CONFLICT(path) DO UPDATE` overwrites only when the new
-row's `synced_at` is newer than the stored `synced_at`. Ordering is by
-index-operation time, not by the source document's `updated_at` and not by
-the `revision` SHA (Git SHAs are not chronologically ordered).
+Revision ordering is established by `canonical_revisions`, updated at write
+time. `indexDocument` rejects any event whose revision does not match the
+canonical revision for the path:
 
-- Same revision, repeated event: idempotent (content unchanged; `synced_at`
-  advances only if the new operation time is newer).
-- New revision with older or equal source `updated_at`: still replaces the
-  stored revision because its `synced_at` is newer.
-- Stale event after a newer revision: rejected; does not overwrite.
-- Concurrent indexing operations: D1 serializes writes; the operation with
-  the greatest `synced_at` wins.
+- Same revision, repeated event: idempotent (content unchanged).
+- Revision matching canonical: indexed (content updated).
+- Revision not matching canonical (stale/delayed event): rejected; row is not
+  modified and sync metadata is not advanced.
+- No canonical_revisions entry: indexing proceeds (first-time indexing).
+
+Limitation: there is a small TOCTOU window between reading `canonical_revisions`
+and writing `search_index`. D1 serializes writes and JavaScript is
+single-threaded, so this window is narrow, but it is not eliminated. For a
+stronger guarantee, `indexDocument` would need to query GitHub for the current
+file SHA at indexing time.
 
 ## `search_index_sync` status table
 
-Tracks the last successful index sync time. `synced_at` is advanced only
-when an indexing operation actually modifies an index row
-(`meta.changes > 0`). A stale or rejected operation does not advance it.
+Tracks the last successful index sync time. `synced_at` is advanced only when
+an indexing operation actually modifies an index row for the canonical
+revision (`meta.changes > 0`). A stale or rejected operation does not advance
+it.
 
 A single global timestamp is a lower bound on index freshness. When
 operations are concurrent or partial, it may not reflect per-row sync state
@@ -70,6 +97,8 @@ precisely; `index_stale` should be treated as advisory.
 ## Bounded queries
 
 - Query string: required, 1–200 characters, normalized (trimmed).
+- Query terms: capped at 5 terms; additional terms are ignored. This bounds
+  the number of LIKE clauses and parameters.
 - Result count: capped at 50 rows per call.
 - Execution: candidates are retrieved in pages of 100, ordered by
   `updated_at DESC`, with `LIMIT/OFFSET` pagination. Each page is filtered
@@ -78,19 +107,22 @@ precisely; `index_stale` should be treated as advisory.
 - Results are never silently truncated as though exhaustive. The response
   includes `candidates_scanned` and `budget_exhausted` so clients can detect
   when the scan budget was reached before finding enough authorized results.
-- D1 row reads/writes stay within the Cloudflare Free tier for the intended
-  plan; the index is small (metadata + derived terms only, no document bodies).
 
-### Completeness vs resource trade-off
+### Completeness vs resource trade-off (honest)
+
+Candidate COUNT is bounded (max 1000), but the underlying SQLite execution
+work is NOT strictly bounded: `LIKE` matching scans rows, and `OFFSET`
+pagination requires scanning and discarding rows before each offset. Total
+execution work can exceed the candidate budget. Do not claim execution cost is
+bounded merely because the candidate count is.
 
 Because path authorization cannot be fully expressed in SQL (prefix matching,
 deny lists, wildcard agents), candidates are filtered in code after retrieval.
 A fixed pre-authorization LIMIT could crowd out authorized results behind a
 large number of inaccessible matches. Paginated retrieval avoids this by
-continuing across pages until enough authorized results are found, but the
-candidate budget (1000) bounds total DB work. When the budget is exhausted
-before 50 authorized results are found, `budget_exhausted` is `true` and
-results may be incomplete.
+continuing across pages until enough authorized results are found. When the
+budget is exhausted before 50 authorized results are found, `budget_exhausted`
+is `true` and results may be incomplete.
 
 ## Stale / missing / unavailable index data
 
@@ -106,10 +138,12 @@ results may be incomplete.
 - Migration `0009_search_index.sql` creates the `search_index` table and an
   index on `updated_at`.
 - Migration `0010_search_index_sync_time.sql` adds the `synced_at` column
-  and an index on it for revision ordering.
-- Rebuild: delete all rows from `search_index`, then re-index from GitHub file
-  tree. Safe to run on demand; serving continues against the old rows until
-  the rebuild completes (rows are deleted/inserted incrementally).
+  and an index on it (metadata only; not used for revision ordering).
+- Migration `0011_canonical_revisions.sql` creates the `canonical_revisions`
+  table for authoritative revision tracking.
+- Rebuild: delete all rows from `search_index` and `canonical_revisions`, then
+  re-index from GitHub file tree. Safe to run on demand; serving continues
+  against the old rows until the rebuild completes.
 - Monitoring: track `search_index` row count, last successful sync timestamp,
   and sync failures; alert on sync failure or index staleness > 24h.
 - Recovery: trigger a full rebuild from GitHub.
@@ -122,10 +156,15 @@ results may be incomplete.
 - shared paths: shared documents appear for all agents
 - rename/delete propagation: reconciliation removes renamed/deleted paths (deferred)
 - stale revisions: older revision does not overwrite newer
-- new revision with older/equal source `updated_at`: still replaces
+- revision matching canonical is indexed (even with older source `updated_at`)
+- stale event with non-matching revision is rejected (even with newer invocation time)
+- stale event is rejected when canonical revision has advanced
+- no canonical_revisions entry allows initial indexing
+- empty revision bypasses canonical check (backward compatibility)
 - duplicate indexing is idempotent
 - `synced_at` uses operation time, not source `updated_at`
 - `search_index_sync.synced_at` advances only on successful row modification
+- canonical_revisions is queried before indexing
 - unauthorized results never appear in output
 - authorized results not crowded out (within candidate budget)
 - candidate retrieval respects the 1000-candidate budget

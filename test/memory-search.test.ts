@@ -86,7 +86,11 @@ function rows(indexed: IndexedRow[]) {
   };
 }
 
-function mockDb(indexed: IndexedRow[], syncedAt: string | null = null) {
+function mockDb(
+  indexed: IndexedRow[],
+  syncedAt: string | null = null,
+  canonicalRevision: string | null = null,
+) {
   return {
     DB: {
       prepare: (sql: string) => {
@@ -128,6 +132,9 @@ function mockDb(indexed: IndexedRow[], syncedAt: string | null = null) {
             if (sql.includes("FROM search_index_sync WHERE id = 1")) {
               return { synced_at: syncedAt };
             }
+            if (sql.includes("FROM canonical_revisions WHERE path = ?")) {
+              return canonicalRevision ? { revision: canonicalRevision } : null;
+            }
             return null;
           },
           run: () => ({ success: true, meta: { changes: 1 } }),
@@ -140,8 +147,9 @@ function mockDb(indexed: IndexedRow[], syncedAt: string | null = null) {
 
 // Simulates search_index ON CONFLICT(path) ... WHERE excluded.synced_at >
 // search_index.synced_at semantics, plus global search_index_sync behavior.
-// Returns the captured SQL, bind params, the current row, and the global
-// synced_at.
+// Also simulates canonical_revisions lookups used by indexDocument to reject
+// stale events. Returns the captured SQL, bind params, the current row, and
+// the global synced_at.
 function makeUpsertMockDb(
   initial: {
     path: string;
@@ -151,6 +159,7 @@ function makeUpsertMockDb(
     updated_at: string;
     synced_at: string;
   } | null,
+  canonicalRevision: string | null = null,
 ) {
   let row: {
     path: string;
@@ -171,6 +180,14 @@ function makeUpsertMockDb(
           bind: (...p: unknown[]) => {
             paramsList.push(p);
             return {
+              first: () => {
+                if (sql.includes("FROM canonical_revisions WHERE path = ?")) {
+                  return canonicalRevision
+                    ? { revision: canonicalRevision }
+                    : null;
+                }
+                return null;
+              },
               run: () => {
                 // Check search_index_sync FIRST: its SQL contains
                 // "search_index" as a substring, so it must be matched before
@@ -698,7 +715,7 @@ describe("indexDocument revision-awareness", () => {
     );
   });
 
-  it("ON CONFLICT SQL uses synced_at for ordering, not updated_at or revision", async () => {
+  it("indexDocument SQL includes synced_at column but no synced_at ordering WHERE clause", async () => {
     const { db, executed } = makeUpsertMockDb(null);
 
     await indexDocument(
@@ -713,8 +730,11 @@ describe("indexDocument revision-awareness", () => {
       s.includes("ON CONFLICT(path) DO UPDATE"),
     );
     expect(upsertSql).toBeDefined();
-    // Ordering is by synced_at, not by revision or updated_at.
-    expect(upsertSql).toContain("excluded.synced_at > search_index.synced_at");
+    // Revision ordering is enforced by the canonical_revisions check in
+    // TypeScript, not by a synced_at WHERE clause in SQL.
+    expect(upsertSql).not.toContain(
+      "excluded.synced_at > search_index.synced_at",
+    );
     expect(upsertSql).not.toContain(
       "excluded.revision <> search_index.revision",
     );
@@ -723,5 +743,156 @@ describe("indexDocument revision-awareness", () => {
     );
     // synced_at column is included in both INSERT and UPDATE SET.
     expect(upsertSql).toContain("synced_at");
+  });
+
+  it("canonical_revisions is queried before indexing", async () => {
+    const { db, executed, paramsList } = makeUpsertMockDb(
+      null,
+      "rev-canonical",
+    );
+
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# content",
+      "rev-canonical",
+      "2026-12-29T00:00:00Z",
+    );
+
+    // A canonical_revisions SELECT should be executed before the index write.
+    const canonicalSelect = executed.find((s) =>
+      s.includes("FROM canonical_revisions WHERE path = ?"),
+    );
+    expect(canonicalSelect).toBeDefined();
+    // The path bind param should be present.
+    const canonicalBind = paramsList.find((p) => p.length === 1);
+    expect(canonicalBind).toBeDefined();
+    expect(canonicalBind![0]).toBe("agent-a/notes.md");
+  });
+
+  it("revision matching canonical is indexed", async () => {
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Old",
+        body_text: "old",
+        revision: "rev-canonical",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T00:00:00Z",
+      },
+      "rev-canonical",
+    );
+
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Newer content",
+      "rev-canonical",
+      "2026-01-01T00:00:00Z", // older source timestamp, but revision matches canonical
+    );
+
+    expect(getRow()!.revision).toBe("rev-canonical");
+    expect(getRow()!.title).toBe("Newer content");
+  });
+
+  it("stale event with non-matching revision is rejected", async () => {
+    const { db, getRow, getGlobalSyncedAt } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Canonical content",
+        body_text: "canonical",
+        revision: "rev-b",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T01:00:00Z",
+      },
+      "rev-b", // canonical revision is B
+    );
+
+    // Delayed event for revision A (stale). canonical_revisions says B is
+    // canonical, so A does not match and must be rejected.
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Stale content",
+      "rev-a",
+      "2026-12-29T02:00:00Z", // even newer invocation time - still rejected
+    );
+
+    expect(getRow()!.revision).toBe("rev-b");
+    expect(getRow()!.title).toBe("Canonical content");
+    expect(getRow()!.synced_at).toBe("2026-12-29T01:00:00Z");
+    // Global sync must NOT advance for a rejected stale event.
+    expect(getGlobalSyncedAt()).toBeNull();
+  });
+
+  it("stale event with newer invocation time is still rejected", async () => {
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Canonical content",
+        body_text: "canonical",
+        revision: "rev-b",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T01:00:00Z",
+      },
+      "rev-b",
+    );
+
+    // Stale event A with a much newer synced_at (simulating a delayed event
+    // that executed later). Must still be rejected because revision A doesn't
+    // match canonical revision B.
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Stale content",
+      "rev-a",
+      "2026-01-01T00:00:00Z",
+      "2026-12-30T00:00:00Z", // synced_at is much newer than stored
+    );
+
+    expect(getRow()!.revision).toBe("rev-b");
+    expect(getRow()!.title).toBe("Canonical content");
+  });
+
+  it("no canonical_revisions entry allows initial indexing", async () => {
+    const { db, getRow } = makeUpsertMockDb(null, null);
+
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Fresh content",
+      "rev-1",
+      "2026-12-29T00:00:00Z",
+    );
+
+    expect(getRow()).not.toBeNull();
+    expect(getRow()!.revision).toBe("rev-1");
+    expect(getRow()!.title).toBe("Fresh content");
+  });
+
+  it("empty revision bypasses canonical check (backward compatibility)", async () => {
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Existing",
+        body_text: "existing",
+        revision: "rev-old",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T00:00:00Z",
+      },
+      "rev-canonical",
+    );
+
+    // Empty revision: canonical check is skipped, indexing proceeds.
+    await indexDocument(
+      db,
+      "agent-a/notes.md",
+      "# Content with empty revision",
+      "",
+      "2026-12-29T00:00:00Z",
+    );
+
+    expect(getRow()!.revision).toBe("");
+    expect(getRow()!.title).toBe("Content with empty revision");
   });
 });

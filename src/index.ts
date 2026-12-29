@@ -666,6 +666,21 @@ export async function proposeMemoryUpdate(
       commitSha ?? undefined,
       authorization.matchedRuleIds,
     );
+    // Record the canonical revision before indexing. indexDocument checks that
+    // the incoming revision still matches the canonical revision, so delayed or
+    // stale indexing events are rejected and cannot overwrite a newer indexed
+    // revision. Best-effort: a failure here does not fail the proposal.
+    if (commitSha) {
+      await env.DB.prepare(
+        `INSERT INTO canonical_revisions (path, revision, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET
+           revision = excluded.revision,
+           updated_at = excluded.updated_at`,
+      )
+        .bind(canonical, commitSha, now)
+        .run();
+    }
     await indexDocument(env, canonical, content, commitSha ?? "", now);
     return {
       content: [
@@ -715,23 +730,34 @@ export function buildSearchTerms(title: string, content: string): string {
 
 // Best-effort index sync: never fail a proposal because indexing failed.
 //
-// Revision ordering uses the index-operation time (`synced_at`), not the
-// source document's `updated_at`. Source timestamps are unreliable for
-// ordering: Git SHAs are not chronologically ordered, and a rewritten
-// document may carry an older or equal `updated_at`. `synced_at` is set to
-// the actual time this indexing operation ran, so a newer operation always
-// wins over an older one regardless of source timestamps.
+// Revision ordering is established by the canonical_revisions table, which is
+// updated at write time in propose_memory_update with the Git commit SHA of
+// the canonical file version. indexDocument rejects any event whose revision
+// does not match the canonical revision for the path, so delayed or stale
+// indexing events cannot overwrite a newer indexed revision.
 //
-// - Same revision, repeated event: idempotent (content unchanged, synced_at
-//   advances only if the operation is newer than the stored one).
-// - New revision with older/equal source `updated_at`: replaces the stored
-//   revision because its `synced_at` is newer.
-// - Stale event after a newer revision: rejected, does not overwrite.
-// - Concurrent operations: D1 serializes writes; the last operation with the
-//   greatest `synced_at` wins.
+// Git SHAs are content-addressed and not chronologically ordered; they are
+// never compared lexicographically for revision ordering. The source
+// document's updated_at and the index invocation time (synced_at) are also
+// not authoritative for ordering.
+//
+// - Same revision, repeated event: idempotent (content unchanged).
+// - New revision: indexed when its commit SHA matches the canonical revision.
+// - Stale/delayed event after a newer write: rejected; canonical_revisions
+//   reflects the newer revision and the incoming revision does not match.
+// - Concurrent operations: D1 serializes writes; the canonical_revisions check
+//   happens before the index write, so only the event matching the canonical
+//   revision at check time proceeds.
 //
 // `search_index_sync.synced_at` is advanced only when this operation actually
-// modified an index row, so a stale/rejected operation never advances it.
+// modified an index row for the canonical revision. A stale/rejected
+// operation never advances it.
+//
+// Limitation: there is a small TOCTOU window between reading
+// canonical_revisions and writing search_index. D1 serializes writes and
+// JavaScript is single-threaded, so this window is narrow, but it is not
+// eliminated. For a stronger guarantee, indexDocument would need to query
+// GitHub for the current file SHA at indexing time.
 export async function indexDocument(
   env: Env,
   path: string,
@@ -741,11 +767,24 @@ export async function indexDocument(
   syncedAt?: string,
 ): Promise<void> {
   try {
+    // Reject stale events: if the canonical revision for this path differs
+    // from the incoming revision, a newer write has occurred and this event
+    // is stale. Do not index.
+    if (revision) {
+      const canonical = await env.DB.prepare(
+        `SELECT revision FROM canonical_revisions WHERE path = ?`,
+      )
+        .bind(path)
+        .first<{ revision: string }>();
+      if (canonical && canonical.revision !== revision) {
+        return;
+      }
+    }
+
     const title = extractTitle(content) || path.split("/").pop() || path;
     const bodyText = buildSearchTerms(title, content);
-    // syncedAt is the actual index-operation time. It is distinct from the
-    // source document's updatedAt and is used for all ordering decisions.
-    // Defaults to the current time; callers may inject a value for testing.
+    // syncedAt records when this indexing operation ran. It is metadata only
+    // and is not used for revision ordering.
     const syncTime = syncedAt ?? new Date().toISOString();
     const indexResult = await env.DB.prepare(
       `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
@@ -755,8 +794,7 @@ export async function indexDocument(
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
-         synced_at = excluded.synced_at
-       WHERE excluded.synced_at > search_index.synced_at`,
+         synced_at = excluded.synced_at`,
     )
       .bind(path, title, bodyText, revision, updatedAt, syncTime)
       .run();
@@ -1072,22 +1110,32 @@ export async function searchIndex(
     const rules = await loadRules(env);
     const terms = q.split(/\s+/).filter(Boolean);
 
+    // Bound the number of query terms to limit the number of LIKE clauses
+    // and bound parameters. Additional terms beyond the cap are ignored.
+    const MAX_QUERY_TERMS = 5;
+    const boundedTerms = terms.slice(0, MAX_QUERY_TERMS);
+
     // Path authorization cannot be fully expressed in SQL (prefix matching,
     // deny lists, wildcard agents), so candidates are retrieved from the
     // index and filtered in code. Retrieval is paginated with a hard
-    // candidate budget to bound DB work. Scanning continues across pages
-    // until enough authorized results are found or the budget is exhausted;
-    // results are never silently truncated as though exhaustive.
+    // candidate budget. NOTE: the candidate count is bounded, but the
+    // underlying SQLite execution work is not strictly bounded: LIKE
+    // matching scans rows and OFFSET pagination requires scanning and
+    // discarding rows before each offset. results are never silently
+    // truncated as though exhaustive; budget_exhausted reports when the
+    // candidate cap was reached before enough authorized results were found.
     const PAGE_SIZE = 100;
     const MAX_CANDIDATES = 1000;
     const RESULT_LIMIT = 50;
 
     let baseSql = `SELECT path, title, updated_at FROM search_index`;
     const params: unknown[] = [];
-    if (terms.length > 0) {
-      const clauses = terms.map(() => `(body_text LIKE ? OR title LIKE ?)`);
+    if (boundedTerms.length > 0) {
+      const clauses = boundedTerms.map(
+        () => `(body_text LIKE ? OR title LIKE ?)`,
+      );
       baseSql += ` WHERE ${clauses.join(" AND ")}`;
-      for (const term of terms) {
+      for (const term of boundedTerms) {
         const like = "%" + term + "%";
         params.push(like, like);
       }
