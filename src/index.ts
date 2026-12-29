@@ -714,8 +714,10 @@ export function buildSearchTerms(title: string, content: string): string {
 }
 
 // Best-effort index sync: never fail a proposal because indexing failed.
-// Idempotent and revision-aware via updated_at: an older event never
-// overwrites a newer indexed revision.
+// Idempotent and revision-aware: an older event never overwrites a newer
+// indexed revision. Compares the revision field (not just updated_at), so a
+// rewritten document with a new revision always replaces the index row; when
+// the revision is unchanged, only a newer updated_at wins.
 export async function indexDocument(
   env: Env,
   path: string,
@@ -734,9 +736,17 @@ export async function indexDocument(
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at
-       WHERE excluded.updated_at > search_index.updated_at`,
+       WHERE excluded.revision <> search_index.revision
+          OR (excluded.revision = search_index.revision
+              AND excluded.updated_at > search_index.updated_at)`,
     )
       .bind(path, title, bodyText, revision, updatedAt)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at`,
+    )
+      .bind(updatedAt)
       .run();
   } catch {
     // Index sync is best-effort.
@@ -1037,6 +1047,11 @@ export async function searchIndex(
   try {
     const rules = await loadRules(env);
     const terms = q.split(/\s+/).filter(Boolean);
+    // Fetch a candidate set larger than the final page so that inaccessible
+    // matches cannot crowd out accessible results after authorization
+    // filtering.
+    const candidateLimit = 200;
+    const resultLimit = 50;
     let sql = `SELECT path, title, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (terms.length > 0) {
@@ -1046,7 +1061,9 @@ export async function searchIndex(
         const like = "%" + term + "%";
         params.push(like, like);
       }
-      sql += ` ORDER BY updated_at DESC LIMIT 50`;
+      sql += ` ORDER BY updated_at DESC LIMIT ${candidateLimit}`;
+    } else {
+      sql += ` ORDER BY updated_at DESC LIMIT ${candidateLimit}`;
     }
     const result = await env.DB.prepare(sql)
       .bind(...params)
@@ -1056,16 +1073,19 @@ export async function searchIndex(
         updated_at: string;
       }>();
     if (!result.success) throw new Error("SEARCH_FAILED");
+    // Index staleness is measured against the last successful sync
+    // timestamp, not against the age of the newest indexed document.
+    const syncResult = await env.DB.prepare(
+      `SELECT synced_at FROM search_index_sync WHERE id = 1`,
+    ).first<{ synced_at: string | null }>();
     const staleThreshold = new Date(
       Date.now() - 24 * 60 * 60 * 1000,
     ).toISOString();
-    const newest = result.results.reduce(
-      (max, row) => (row.updated_at > max ? row.updated_at : max),
-      "",
-    );
-    const indexStale = newest < staleThreshold;
+    const syncedAt = syncResult?.synced_at ?? null;
+    const indexStale = syncedAt === null || syncedAt < staleThreshold;
     const visible: Array<{ path: string; title: string }> = [];
     for (const row of result.results) {
+      if (visible.length >= resultLimit) break;
       if (canAccess(agent, row.path, "read", rules)) {
         visible.push({ path: row.path, title: row.title });
       }
