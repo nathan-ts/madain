@@ -38,11 +38,11 @@ the existing row (idempotent, revision-aware via `canonical_revisions`).
 A separate `canonical_revisions` table (migration `0011_canonical_revisions.sql`)
 tracks the latest known canonical (HEAD) revision per path:
 
-| Column       | Type             | Notes                                                                                                |
-| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------- |
-| `path`       | TEXT PRIMARY KEY | Canonical repository path (normalized).                                                              |
-| `revision`   | TEXT             | The Git commit SHA of the canonical file version.                                                    |
-| `updated_at` | TEXT             | When the canonical revision was last updated (write time).                                           |
+| Column       | Type             | Notes                                                      |
+| ------------ | ---------------- | ---------------------------------------------------------- |
+| `path`       | TEXT PRIMARY KEY | Canonical repository path (normalized).                    |
+| `revision`   | TEXT             | The Git commit SHA of the canonical file version.          |
+| `updated_at` | TEXT             | When the canonical revision was last updated (write time). |
 
 `propose_memory_update` upserts `canonical_revisions[path]` with the commit SHA
 immediately before calling `indexDocument`. `indexDocument` reads
