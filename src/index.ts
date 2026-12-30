@@ -227,13 +227,7 @@ export async function proposeMemoryUpdate(
     summary,
   }: { path: string; content: string; title: string; summary: string },
 ): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
-  console.log(
-    `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} path=${path}`,
-  );
   if (!checkRateLimit(agent.agent_id)) {
-    console.log(
-      `DEBUG proposeMemoryUpdate: rateLimitFailed agent=${agent.agent_id}`,
-    );
     return {
       isError: true,
       content: [{ type: "text", text: "Rate limit exceeded." }],
@@ -292,13 +286,7 @@ export async function proposeMemoryUpdate(
 
   try {
     const rules = await loadRules(env);
-    console.log(
-      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} loadRules=${rules.length} rules`,
-    );
     const authorization = evaluateAccess(agent, canonical, "write", rules);
-    console.log(
-      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} evalAllowed=${authorization.allowed}`,
-    );
     if (!authorization.allowed) {
       await audit(
         env,
@@ -325,9 +313,6 @@ export async function proposeMemoryUpdate(
       ...scanForSecrets(title),
       ...scanForSecrets(summary),
     ];
-    console.log(
-      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} secretHits=${secretHits.length}`,
-    );
     if (secretHits.length > 0) {
       await audit(
         env,
@@ -357,9 +342,6 @@ export async function proposeMemoryUpdate(
     } catch {
       // File does not exist yet; baseSha stays null
     }
-    console.log(
-      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} getFileSha=${baseSha}`,
-    );
 
     // Idempotency key from agent + path + content
     const idempotencyKey = await sha256(
@@ -387,9 +369,6 @@ export async function proposeMemoryUpdate(
         now,
       )
       .run();
-    console.log(
-      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} dedupChanges=${dedupResult.meta?.changes}`,
-    );
     const claim = dedupResult;
 
     let existing: {
