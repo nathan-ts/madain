@@ -227,7 +227,13 @@ export async function proposeMemoryUpdate(
     summary,
   }: { path: string; content: string; title: string; summary: string },
 ): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  console.log(
+    `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} path=${path}`,
+  );
   if (!checkRateLimit(agent.agent_id)) {
+    console.log(
+      `DEBUG proposeMemoryUpdate: rateLimitFailed agent=${agent.agent_id}`,
+    );
     return {
       isError: true,
       content: [{ type: "text", text: "Rate limit exceeded." }],
@@ -286,7 +292,13 @@ export async function proposeMemoryUpdate(
 
   try {
     const rules = await loadRules(env);
+    console.log(
+      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} loadRules=${rules.length} rules`,
+    );
     const authorization = evaluateAccess(agent, canonical, "write", rules);
+    console.log(
+      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} evalAllowed=${authorization.allowed}`,
+    );
     if (!authorization.allowed) {
       await audit(
         env,
@@ -313,6 +325,9 @@ export async function proposeMemoryUpdate(
       ...scanForSecrets(title),
       ...scanForSecrets(summary),
     ];
+    console.log(
+      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} secretHits=${secretHits.length}`,
+    );
     if (secretHits.length > 0) {
       await audit(
         env,
@@ -342,6 +357,9 @@ export async function proposeMemoryUpdate(
     } catch {
       // File does not exist yet; baseSha stays null
     }
+    console.log(
+      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} getFileSha=${baseSha}`,
+    );
 
     // Idempotency key from agent + path + content
     const idempotencyKey = await sha256(
@@ -355,7 +373,7 @@ export async function proposeMemoryUpdate(
     // Atomic idempotency claim: idempotency_key is UNIQUE, so only one
     // caller wins the INSERT under concurrency. Losers read the existing
     // record instead of creating a duplicate proposal.
-    const claim = await env.DB.prepare(
+    const dedupResult = await env.DB.prepare(
       `INSERT OR IGNORE INTO proposal_dedup
        (proposal_id, agent_id, idempotency_key, authorization_rule_ids_json, state, created_at, updated_at)
        VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
@@ -369,6 +387,10 @@ export async function proposeMemoryUpdate(
         now,
       )
       .run();
+    console.log(
+      `DEBUG proposeMemoryUpdate: agent=${agent.agent_id} dedupChanges=${dedupResult.meta?.changes}`,
+    );
+    const claim = dedupResult;
 
     let existing: {
       proposal_id: string;
@@ -695,17 +717,55 @@ export async function proposeMemoryUpdate(
         commitSha ?? undefined,
         authorization.matchedRuleIds,
       );
-      // Record the canonical revision under the per-path write lock. Before
-      // writing, re-verify we still hold the lock: if the lease expired while
-      // the GitHub write was in flight, a successor may have taken the lock
-      // and we must not overwrite canonical state or release their lock.
+      // Record the canonical revision under the per-path write lock. The
+      // upsert is atomic: it only succeeds if this holder still owns an
+      // unexpired lock. If the lease expired while the GitHub write was in
+      // flight, a successor may have taken the lock and the WHERE EXISTS
+      // clause rejects the stale holder (changes=0).
       if (commitSha) {
-        const stillHoldsLock = await checkLockOwnership(
-          env,
-          canonical,
-          lockHolder,
-        );
-        if (!stillHoldsLock) {
+        const canonResult = await env.DB.prepare(
+          `INSERT INTO canonical_revisions (path, revision, updated_at)
+           SELECT ?, ?, ?
+           WHERE EXISTS (
+             SELECT 1 FROM write_locks
+             WHERE path = ? AND holder = ? AND expires_at > ?
+           )
+           ON CONFLICT(path) DO UPDATE SET
+             revision = excluded.revision,
+             updated_at = excluded.updated_at
+           WHERE EXISTS (
+             SELECT 1 FROM write_locks wl2
+             WHERE wl2.path = canonical_revisions.path
+               AND wl2.holder = ?
+               AND wl2.expires_at > ?
+           )`,
+        )
+          .bind(
+            canonical,
+            commitSha,
+            now,
+            canonical,
+            lockHolder,
+            now,
+            lockHolder,
+            now,
+          )
+          .run();
+        const canonChanges = canonResult.meta?.changes ?? 0;
+        if (canonChanges > 0) {
+          // indexDocument runs under the same lock. It independently embeds
+          // the lock-ownership check in its own SQL, providing defense-in-depth
+          // for any caller that bypasses the lock.
+          await indexDocument(
+            env,
+            canonical,
+            content,
+            commitSha,
+            now,
+            now,
+            lockHolder,
+          );
+        } else {
           await audit(
             env,
             agent.agent_id,
@@ -721,24 +781,6 @@ export async function proposeMemoryUpdate(
             ],
           };
         }
-        // canonical_revisions stores the commit SHA of the content that was
-        // successfully indexed into search_index. It does NOT represent the
-        // default-branch HEAD or any PR merge state — PR merge order is
-        // independent of proposal order and is not tracked here.
-        await env.DB.prepare(
-          `INSERT INTO canonical_revisions (path, revision, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(path) DO UPDATE SET
-             revision = excluded.revision,
-             updated_at = excluded.updated_at`,
-        )
-          .bind(canonical, commitSha, now)
-          .run();
-        // indexDocument runs under the same lock. It independently re-checks
-        // canonical_revisions and rejects any event whose revision does not
-        // match, providing defense-in-depth for any caller that bypasses the
-        // lock.
-        await indexDocument(env, canonical, content, commitSha, now);
       }
 
       return {
@@ -840,11 +882,19 @@ export async function acquireWriteLock(
 ): Promise<boolean> {
   const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + LOCK_TTL_MS).toISOString();
+  // Atomic acquire-or-reclaim-expired:
+  // - No row: INSERT succeeds (changes=1)
+  // - Row exists, expired (expires_at < now): UPDATE succeeds (changes=1)
+  // - Row exists, valid: WHERE false, no change (changes=0)
+  // SQLite's ON CONFLICT DO UPDATE WHERE is atomic; no separate SELECT needed.
   const result = await env.DB.prepare(
     `INSERT INTO write_locks (path, holder, acquired_at, expires_at)
      VALUES (?, ?, ?, ?)
-     ON CONFLICT(path) DO NOTHING
-     WHERE expires_at < ?`,
+     ON CONFLICT(path) DO UPDATE SET
+       holder = excluded.holder,
+       acquired_at = excluded.acquired_at,
+       expires_at = excluded.expires_at
+     WHERE write_locks.expires_at < ?`,
   )
     .bind(path, holder, now, expiresAt, now)
     .run();
@@ -861,34 +911,17 @@ export async function releaseWriteLock(
     .run();
 }
 
-// Verifies the caller still holds the write lock for the given path.
-// Called before every critical state mutation (canonical_revisions write,
-// indexDocument) to prevent a stale holder whose lease has expired from
-// overwriting state or releasing a successor's lock. D1 serializes writes
-// and JavaScript is single-threaded, so a successful check means no other
-// proposal can interleave before the mutation completes.
-export async function checkLockOwnership(
-  env: Env,
-  path: string,
-  holder: string,
-): Promise<boolean> {
-  const now = new Date().toISOString();
-  const row = await env.DB.prepare(
-    `SELECT holder FROM write_locks WHERE path = ? AND expires_at > ?`,
-  )
-    .bind(path, now)
-    .first<{ holder: string }>();
-  return row?.holder === holder;
-}
-
 // Best-effort index sync: never fail a proposal because indexing failed.
 //
 // Revision ordering is established by the per-path write lock in
-// propose_memory_update. Because the lock serializes proposals for this path,
-// invocation order matches D1 update order: the lock holder's commit SHA is
-// always the latest canonical revision. indexDocument rejects any event whose
-// revision does not match the canonical revision, providing defense-in-depth
-// for any caller that bypasses the lock.
+// propose_memory_update. indexDocument embeds the lock-ownership check
+// directly in its SQL mutations (search_index and search_index_sync), so a
+// stale holder whose lease expired cannot write to either table.
+//
+// When called with a lockHolder, indexDocument verifies the caller still
+// owns an unexpired lock as part of each mutation. When called without a
+// lockHolder (independent callers), it falls back to the canonical_revisions
+// revision check (defense-in-depth only).
 //
 // Git SHAs are content-addressed and not chronologically ordered; they are
 // never compared lexicographically for revision ordering. The source
@@ -896,16 +929,18 @@ export async function checkLockOwnership(
 // not authoritative for ordering.
 //
 // - Same revision, repeated event: idempotent (content unchanged).
-// - Revision matching canonical: indexed when propose_memory_update wins the
-//   write lock and its canonical_revisions upsert succeeds.
+// - Revision matching canonical: indexed when the lock holder's
+//   canonical_revisions upsert succeeds.
 // - Stale/delayed event after a newer write: rejected; canonical_revisions
 //   reflects the newer revision and the incoming revision does not match.
 // - Concurrent operations: the per-path write lock serializes proposals, so
 //   only the lock holder updates canonical_revisions and calls indexDocument.
+//   The SQL mutations embed the ownership check, so a stale holder cannot
+//   write even if the lease expires between the check and the mutation.
 //
 // `search_index_sync.synced_at` is advanced only when this operation actually
-// modified an index row for the canonical revision. A stale/rejected
-// operation never advances it.
+// modified an index row for the canonical revision AND the caller still holds
+// the lock. A stale/rejected operation never advances it.
 //
 // Residual limitation: the lock serializes proposals but does not wait for
 // GitHub PR merges. If proposal A holds the lock and writes first, but
@@ -922,6 +957,7 @@ export async function indexDocument(
   revision: string,
   updatedAt: string,
   syncedAt?: string,
+  lockHolder?: string,
 ): Promise<void> {
   try {
     // Reject stale events: if the canonical revision for this path differs
@@ -943,22 +979,78 @@ export async function indexDocument(
     // syncedAt records when this indexing operation ran. It is metadata only
     // and is not used for revision ordering.
     const syncTime = syncedAt ?? new Date().toISOString();
-    const indexResult = await env.DB.prepare(
-      `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-       VALUES (?, ?, ?, [], ?, ?, ?)
-       ON CONFLICT(path) DO UPDATE SET
-         title = excluded.title,
-         body_text = excluded.body_text,
-         revision = excluded.revision,
-         updated_at = excluded.updated_at,
-         synced_at = excluded.synced_at`,
-    )
-      .bind(path, title, bodyText, revision, updatedAt, syncTime)
+    // now is used for the lock expiry check (expires_at > now). It is
+    // computed inside this function so that indexDocument is self-contained
+    // regardless of who calls it.
+    const now = new Date().toISOString();
+
+    // Build the search_index upsert with an embedded lock-ownership check
+    // when a lockHolder is provided. Without a holder, the upsert is
+    // unconditional (independent callers rely on the canonical_revisions
+    // revision check above).
+    const indexSql = lockHolder
+      ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+         SELECT ?, ?, ?, [], ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM write_locks
+           WHERE path = ? AND holder = ? AND expires_at > ?
+         )
+         ON CONFLICT(path) DO UPDATE SET
+           title = excluded.title,
+           body_text = excluded.body_text,
+           revision = excluded.revision,
+           updated_at = excluded.updated_at,
+           synced_at = excluded.synced_at
+         WHERE EXISTS (
+           SELECT 1 FROM write_locks wl2
+           WHERE wl2.path = search_index.path
+             AND wl2.holder = ?
+             AND wl2.expires_at > ?
+         )`
+      : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+         VALUES (?, ?, ?, [], ?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET
+           title = excluded.title,
+           body_text = excluded.body_text,
+           revision = excluded.revision,
+           updated_at = excluded.updated_at,
+           synced_at = excluded.synced_at`;
+
+    const indexResult = await env.DB.prepare(indexSql)
+      .bind(
+        ...(lockHolder
+          ? [
+              path,
+              title,
+              bodyText,
+              revision,
+              updatedAt,
+              syncTime,
+              path,
+              lockHolder,
+              now,
+              lockHolder,
+              now,
+            ]
+          : [path, title, bodyText, revision, updatedAt, syncTime]),
+      )
       .run();
     // Only advance global sync status when this operation actually modified
-    // an index row. A stale or rejected operation must not advance it.
+    // an index row AND the caller still holds the lock.
     const changes = indexResult.meta?.changes ?? 0;
-    if (changes > 0) {
+    if (changes > 0 && lockHolder) {
+      await env.DB.prepare(
+        `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+         ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
+         WHERE excluded.synced_at > search_index_sync.synced_at
+           AND EXISTS (
+             SELECT 1 FROM write_locks
+             WHERE path = ? AND holder = ? AND expires_at > ?
+           )`,
+      )
+        .bind(syncTime, path, lockHolder, now)
+        .run();
+    } else if (changes > 0 && !lockHolder) {
       await env.DB.prepare(
         `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at

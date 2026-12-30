@@ -189,11 +189,12 @@ function makeUpsertMockDb(
                 return null;
               },
               run: () => {
+                const params = paramsList[paramsList.length - 1];
                 // Check search_index_sync FIRST: its SQL contains
                 // "search_index" as a substring, so it must be matched before
                 // the search_index check to avoid misrouting.
                 if (sql.includes("INSERT INTO search_index_sync")) {
-                  const [gs] = p as [string];
+                  const [gs] = params as [string];
                   if (globalSyncedAt === null || gs > globalSyncedAt) {
                     globalSyncedAt = gs as string;
                     return { success: true, meta: { changes: 1 } };
@@ -202,7 +203,7 @@ function makeUpsertMockDb(
                 }
                 if (sql.includes("INSERT INTO search_index")) {
                   const [path, title, bodyText, revision, updatedAt, syncedAt] =
-                    p as [string, string, string, string, string, string];
+                    params as [string, string, string, string, string, string];
                   if (row === null || syncedAt > row.synced_at) {
                     row = {
                       path,
@@ -526,14 +527,17 @@ describe("indexDocument revision-awareness", () => {
   // from the source document's updated_at.
 
   it("new revision replaces old revision even with older source updated_at", async () => {
-    const { db, getRow } = makeUpsertMockDb({
-      path: "agent-a/notes.md",
-      title: "Old",
-      body_text: "old",
-      revision: "rev-old",
-      updated_at: "2026-12-29T00:00:00Z",
-      synced_at: "2026-12-29T00:00:00Z",
-    });
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Old",
+        body_text: "old",
+        revision: "rev-newer",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T00:00:00Z",
+      },
+      "rev-newer", // canonical revision matches the revision being written
+    );
 
     // New revision has an OLDER source updated_at but a NEWER synced_at
     // (operation time). It must still replace the stored revision.
@@ -551,14 +555,17 @@ describe("indexDocument revision-awareness", () => {
   });
 
   it("new revision replaces old revision when source updated_at is equal", async () => {
-    const { db, getRow } = makeUpsertMockDb({
-      path: "agent-a/notes.md",
-      title: "Old",
-      body_text: "old",
-      revision: "rev-old",
-      updated_at: "2026-12-29T00:00:00Z",
-      synced_at: "2026-12-29T00:00:00Z",
-    });
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Old",
+        body_text: "old",
+        revision: "rev-newer",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T00:00:00Z",
+      },
+      "rev-newer", // canonical revision matches
+    );
 
     // Same source updated_at but newer synced_at (operation time). Must
     // replace because synced_at ordering decides, not source updated_at.
@@ -606,14 +613,17 @@ describe("indexDocument revision-awareness", () => {
   });
 
   it("stale event does not overwrite a newer revision", async () => {
-    const { db, getRow } = makeUpsertMockDb({
-      path: "agent-a/notes.md",
-      title: "Newer",
-      body_text: "newer",
-      revision: "rev-newer",
-      updated_at: "2026-12-29T00:00:00Z",
-      synced_at: "2026-12-29T01:00:00Z", // newer sync time
-    });
+    const { db, getRow } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Newer",
+        body_text: "newer",
+        revision: "rev-newer",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T01:00:00Z", // newer sync time
+      },
+      "rev-newer", // canonical revision matches stored revision
+    );
 
     // Stale event with an OLDER synced_at must not overwrite.
     // Inject an older synced_at to simulate a delayed/stale event.
@@ -674,16 +684,19 @@ describe("indexDocument revision-awareness", () => {
   });
 
   it("global search_index_sync.synced_at advances only when a row is modified", async () => {
-    const { db, getGlobalSyncedAt } = makeUpsertMockDb({
-      path: "agent-a/notes.md",
-      title: "Existing",
-      body_text: "existing",
-      revision: "rev-1",
-      updated_at: "2026-12-29T00:00:00Z",
-      synced_at: "2026-12-29T01:00:00Z", // newer than the incoming event
-    });
+    const { db, getGlobalSyncedAt } = makeUpsertMockDb(
+      {
+        path: "agent-a/notes.md",
+        title: "Existing",
+        body_text: "existing",
+        revision: "rev-1",
+        updated_at: "2026-12-29T00:00:00Z",
+        synced_at: "2026-12-29T01:00:00Z", // newer than the incoming event
+      },
+      "rev-1", // canonical revision matches stored revision
+    );
 
-    // Stale event: synced_at is older than stored, so row is NOT modified.
+    // Stale event: revision doesn't match canonical, so row is NOT modified.
     // Global sync must NOT advance. Inject an older synced_at to simulate
     // a delayed event.
     await indexDocument(
