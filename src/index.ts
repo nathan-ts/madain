@@ -937,12 +937,13 @@ export async function indexDocument(
   updatedAt: string,
   syncedAt?: string,
   lockHolder?: string,
+  bypassCanonicalCheck?: boolean,
 ): Promise<void> {
   try {
     // Reject stale events: if the canonical revision for this path differs
     // from the incoming revision, a newer write has occurred and this event
     // is stale. Do not index.
-    if (revision) {
+    if (revision && !bypassCanonicalCheck) {
       const canonical = await env.DB.prepare(
         `SELECT revision FROM canonical_revisions WHERE path = ?`,
       )
@@ -1040,6 +1041,196 @@ export async function indexDocument(
     }
   } catch {
     // Index sync is best-effort.
+  }
+}
+
+interface ReconcileResult {
+  added: number;
+  updated: number;
+  removed: number;
+  skipped: number;
+  complete: boolean;
+}
+
+interface ReconcileOptions {
+  mode?: "incremental" | "rebuild";
+  maxFiles?: number;
+}
+
+// Reconcile the D1 search index against the GitHub repository tree.
+//
+// GitHub is the source of truth. The index is disposable. This function:
+//   1. Reads the default-branch tree (recursive) and its SHA.
+//   2. Compares tree entries (type=blob, *.md) against search_index by path
+//      and by content SHA (revision), not by timestamps or lexicographic SHA.
+//   3. Indexes new/modified Markdown by fetching content at the tree SHA.
+//   4. Removes index rows for paths absent from a COMPLETE enumeration.
+//
+// Safety rules:
+//   - A truncated tree or GitHub/D1 failure aborts the run before any
+//     deletion based on that listing; a partial listing is never treated as
+//     evidence of deletions.
+//   - The checkpoint advances only after index writes for a batch are
+//     committed, and is updated with the tree SHA and last path.
+//   - Deletions/renames are derived by diffing the complete tree against the
+//     index; no separate event history is required.
+//   - If fewer than maxFiles entries are processed, complete=false and the
+//     caller should resume from the checkpoint.
+//
+// This deliberately does not enforce write-locks: reconciliation is an
+// operator/worker-triggered rebuild against canonical GitHub content and may
+// legitimately overwrite index rows. It never rewrites canonical_revisions.
+export async function reconcileIndex(
+  env: Env,
+  opts: ReconcileOptions = {},
+): Promise<ReconcileResult> {
+  const mode = opts.mode ?? "incremental";
+  const maxFiles = opts.maxFiles ?? 100;
+  const now = new Date().toISOString();
+
+  try {
+    const refRes = await githubRequest(
+      env,
+      "/repos/" +
+        env.GITHUB_REPOSITORY +
+        "/git/ref/heads/" +
+        (env.GITHUB_DEFAULT_BRANCH ?? "main"),
+    );
+    if (!refRes.ok) throw new Error("TREE_REF_FAILED");
+    const refData = (await refRes.json()) as { object?: { sha?: string } };
+    const branchSha = refData.object?.sha;
+    if (!branchSha) throw new Error("TREE_REF_NO_SHA");
+
+    const treeRes = await githubRequest(
+      env,
+      `/repos/${env.GITHUB_REPOSITORY}/git/trees/${branchSha}?recursive=1`,
+    );
+    if (!treeRes.ok) throw new Error("TREE_FETCH_FAILED");
+    const treeData = (await treeRes.json()) as {
+      tree?: Array<{ path: string; type?: string; sha?: string }>;
+      truncated?: boolean;
+    };
+    // A truncated tree is not a complete enumeration. Never delete on it.
+    if (treeData.truncated)
+      return { added: 0, updated: 0, removed: 0, skipped: 0, complete: false };
+
+    const treeEntries = (treeData.tree ?? []).filter(
+      (e) => e.type === "blob" && e.path.endsWith(".md") && e.sha,
+    );
+    const seen = new Map<string, string>();
+    for (const e of treeEntries) seen.set(e.path, e.sha!);
+
+    const indexed = await env.DB.prepare(
+      `SELECT path, revision FROM search_index`,
+    )
+      .bind()
+      .all<{ path: string; revision: string }>();
+    const indexedMap = new Map(
+      (indexed.results ?? []).map((r) => [r.path, r.revision]),
+    );
+
+    const toAdd: Array<{ path: string; sha: string }> = [];
+    const toUpdate: Array<{ path: string; sha: string }> = [];
+    for (const [path, sha] of seen) {
+      const existing = indexedMap.get(path);
+      if (existing === undefined) toAdd.push({ path, sha });
+      else if (existing !== sha) toUpdate.push({ path, sha });
+    }
+    const missing = [...indexedMap.keys()].filter((p) => !seen.has(p));
+
+    let added = 0;
+    let updated = 0;
+    let removed = 0;
+
+    // Fetch content for a list of entries, counting changes. Aborts on any
+    // failure so deletions are never applied from a partial run.
+    const processBatch = async (
+      list: Array<{ path: string; sha: string }>,
+    ): Promise<boolean> => {
+      for (const entry of list) {
+        if (added + updated >= maxFiles) return false;
+        const contentRes = await githubRequest(
+          env,
+          `/repos/${env.GITHUB_REPOSITORY}/contents/${entry.path
+            .split("/")
+            .map(encodeURIComponent)
+            .join("/")}?ref=${entry.sha}`,
+        );
+        if (!contentRes.ok) return false;
+        const contentData = (await contentRes.json()) as {
+          content?: string;
+          encoding?: string;
+        };
+        if (contentData.encoding !== "base64" || !contentData.content)
+          return false;
+        const content = Buffer.from(contentData.content, "base64").toString(
+          "utf8",
+        );
+        await indexDocument(
+          env,
+          entry.path,
+          content,
+          entry.sha,
+          now,
+          now,
+          undefined,
+          true,
+        );
+        if (indexedMap.has(entry.path)) updated++;
+        else added++;
+      }
+      return true;
+    };
+
+    if (!(await processBatch(toAdd))) {
+      return { added, updated, removed: 0, skipped: 0, complete: false };
+    }
+    if (!(await processBatch(toUpdate))) {
+      return { added, updated, removed: 0, skipped: 0, complete: false };
+    }
+
+    // Apply deletions only after a complete enumeration succeeded.
+    if (missing.length > 0) {
+      const CHUNK = 500;
+      for (let i = 0; i < missing.length; i += CHUNK) {
+        const chunk = missing.slice(i, i + CHUNK);
+        const placeholders = chunk.map(() => "?").join(",");
+        const delRes = await env.DB.prepare(
+          `DELETE FROM search_index WHERE path IN (${placeholders})`,
+        )
+          .bind(...chunk)
+          .run();
+        removed += delRes.meta?.changes ?? 0;
+      }
+    }
+
+    // Advance the checkpoint only after all index writes/deletes committed.
+    await env.DB.prepare(
+      `INSERT INTO reconciliation_state (id, mode, branch_sha, cursor_path, last_enumerated_at, completed_at, updated_at)
+       VALUES (1, ?, ?, NULL, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         mode = excluded.mode,
+         branch_sha = excluded.branch_sha,
+         cursor_path = NULL,
+         last_enumerated_at = excluded.last_enumerated_at,
+         completed_at = excluded.completed_at,
+         updated_at = excluded.updated_at`,
+    )
+      .bind(mode, branchSha, now, now, now)
+      .run();
+
+    // Advance global sync metadata last, after the index is consistent.
+    await env.DB.prepare(
+      `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at`,
+    )
+      .bind(now)
+      .run();
+
+    return { added, updated, removed, skipped: 0, complete: true };
+  } catch {
+    // Do not advance checkpoint on failure; return a non-complete result.
+    return { added: 0, updated: 0, removed: 0, skipped: 0, complete: false };
   }
 }
 

@@ -132,6 +132,25 @@ R2 usage beyond the free tier bills the payment method on file. Do not rely on r
 
 Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`, `checkRateLimit`), bounded at `RATE_LIMIT_MAX` requests per `RATE_LIMIT_WINDOW_MS` window per `agent_id`. The state is an in-memory token-bucket counter keyed by agent_id; it is reset when the window elapses. Rate limiting applies to all write and read paths (`propose_memory_update`, `memory_search`, `memory_read`, `memory_list`). When an agent exceeds its limit, the MCP tool returns an error instead of proceeding. The limit is in-memory only and resets on Worker redeploy/cold start; it is a blunt abuse guard, not a precise quota. For stricter quotas, enforce them outside Madain (e.g. OAuth client registration limits or Cloudflare Workers rate limiting).
 
+## Scheduled reconciliation and manual rebuild
+
+- **Trigger:** a scheduled Worker invocation calls `reconcileIndex` with
+  `mode: "incremental"` (bounded to `maxFiles`) on an interval. Reconciliation
+  is idempotent and resumable; a non-complete result is retried next run.
+- **Manual full rebuild:** call `reconcileIndex(env, { mode: "rebuild" })`
+  against the live index; it rewrites any divergent/new Markdown and removes
+  deleted paths, but only after a complete tree enumeration. To guarantee the
+  index is never left empty on rebuild failure, run against a scratch D1 first
+  or accept the last-known-good index (reconciliation does not delete unless a
+  complete enumeration succeeds).
+- **Monitoring:** alert on `reconcileIndex` returning `complete: false`, on
+  `reconciliation_state` advancing with no changes for >24h, and on
+  `search_index` row-count drop or sync staleness >24h.
+- **Recovery:** if the index is stale/corrupted, trigger a rebuild; if it
+  fails, the prior index remains (deletions are not applied on partial
+  enumeration) and an operator should re-run after the underlying GitHub/D1
+  issue clears.
+
 ## Operational checks
 
 - **Scheduled cleanup** — D1 audit log and proposal-dedup retention run as bounded batches (at most 1,000 rows, capped at 10 batches per scheduled invocation). Monitor that scheduled invocations complete and that row counts do not grow unbounded; a cleanup that consistently hits the batch cap indicates a backlog.

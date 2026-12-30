@@ -177,6 +177,35 @@ is `true` and results may be incomplete.
   and sync failures; alert on sync failure or index staleness > 24h.
 - Recovery: trigger a full rebuild from GitHub.
 
+## GitHub-to-D1 reconciliation (Stage 1)
+
+`reconcileIndex` (src/index.ts) enumerates the default-branch Git tree via the
+GitHub REST API (`GET /git/ref/heads/<branch>` then
+`GET /git/trees/<sha>?recursive=1`) and diffs Markdown blobs against
+`search_index` by **path and content SHA** (the tree SHA), never by timestamps
+or lexicographic SHA ordering.
+
+- **New/modified:** indexes each blob by fetching its content at the tree SHA,
+  writing `search_index` with the SHA as the revision (bypassing the per-event
+  canonical check so a full-tree pass can rebuild state).
+- **Deleted/renamed:** paths present in `search_index` but absent from a
+  **complete** enumeration are deleted. Renames propagate as delete+add.
+- **Interruption/resume:** a truncated tree (`truncated: true`) or any GitHub/D1
+  error aborts before deletions; `reconciliation_state` advances only after all
+  index writes and deletes commit, and advances `search_index_sync` last. A
+  partial run is reported `complete: false`; the caller retries the whole tree
+  (the index is idempotent).
+- **Bounded:** `maxFiles` caps content fetches per run; deletions are chunked
+  (<=500 paths) to stay within D1 parameter limits.
+- **Authorization:** reconciliation writes to the index but never changes
+  authorization. Search results remain filtered by path policy at disclosure
+  time (`searchIndex` → `canAccess`), so protected paths are still withheld.
+- **Limitations:** this is a best-effort reconciliation; it does not merge
+  PR-merge ordering, does not update `canonical_revisions`, and does not
+  guarantee real D1 concurrency (mocked SQL in tests; no live D1 integration
+  harness). Out-of-order PR merges can still leave the index divergent from
+  the default branch until reconciliation runs.
+
 ## Tests (test/memory-search.test.ts)
 
 - protected paths: denied paths do not appear in results

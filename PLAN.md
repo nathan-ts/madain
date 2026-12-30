@@ -239,6 +239,19 @@ A roadmap item is complete only when its implementation (where applicable), test
 - Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha` + direct REST API (branch/create-ref, contents/PUT, pulls/POST), `.github/**` write denial, adversarial path-policy tests. Direct merge via PUT /pulls/{number}/merge; proposal state ends at `dispatched`.
 - Read-path code: `whoami`, `memory_read`, `memory_list`, `memory_search` MCP tools, D1 `search_index` migration (`0009_search_index.sql`), path-policy and authorization-provenance tests (fixtures for deny precedence, equal-specificity rules, malformed policy, audit attribution), per-agent rate limiting (`checkRateLimit`).
 
+### Stage 1 reconciliation (implemented, mocked SQL)
+
+`reconcileIndex` diffs the default-branch Git tree against `search_index` by
+content SHA (not timestamps/lexicographic SHA), indexes new/modified Markdown,
+and deletes stale rows only after a **complete** enumeration (a truncated tree
+aborts before any delete). `reconciliation_state` advances only after index
+commits; `search_index_sync` advances last. Bounded by `maxFiles`, deletions
+chunked to D1 parameter limits. `test/reconcile.test.ts` covers new/modified,
+deleted, truncated-tree (no deletion), idempotent, and content-failure
+(non-complete, no deletion) cases. These are **mocked SQL/verification tests**;
+no live D1 or real GitHub concurrency harness exists in this environment.
+Out-of-order PR merges and best-effort indexing remain documented limitations.
+
 ## Not yet verified (do not assume)
 
 - Terraform backend/remote-state configuration, `cf auth whoami`, Terraform plan/apply.
