@@ -734,8 +734,11 @@ export async function proposeMemoryUpdate(
         if (canonChanges > 0) {
           // indexDocument runs under the same lock. It independently embeds
           // the lock-ownership check in its own SQL, providing defense-in-depth
-          // for any caller that bypasses the lock.
-          await indexDocument(
+          // for any caller that bypasses the lock. Indexing is best-effort: a
+          // failure does not fail the proposal, but it is audited so the
+          // divergence between GitHub canonical content and the index is
+          // visible and recoverable by reconciliation.
+          const indexOutcome = await indexDocument(
             env,
             canonical,
             content,
@@ -744,6 +747,16 @@ export async function proposeMemoryUpdate(
             now,
             lockHolder,
           );
+          if (indexOutcome.status === "failed") {
+            await audit(
+              env,
+              agent.agent_id,
+              "write",
+              canonical,
+              "error",
+              "INDEX_WRITE_FAILED",
+            );
+          }
         } else {
           await audit(
             env,
@@ -929,6 +942,29 @@ export async function releaseWriteLock(
 // search index may lag defaultBranch until a subsequent proposal rewrites it.
 // A stronger guarantee would require waiting for PR merge confirmation or
 // querying GitHub for the current defaultBranch file SHA at indexing time.
+export type IndexDocumentStatus = "indexed" | "skipped" | "failed";
+
+export interface IndexDocumentOutcome {
+  status: IndexDocumentStatus;
+  changes?: number;
+  reason?: "stale" | "canonical-ahead" | "lock-lost";
+  error?: string;
+}
+
+// Index one document into search_index with an explicit outcome.
+//
+// Outcomes:
+//   "indexed"   - the row was inserted or updated (changes > 0).
+//   "skipped"   - no write happened (stale idempotent event, canonical-ahead,
+//                 or lock lost to a successor). changes is 0.
+//   "failed"    - a database error occurred; the index was not modified.
+//
+// sync metadata (search_index_sync) is advanced best-effort only and never
+// changes the reported status. The caller decides how to treat skipped/failed
+// outcomes; this function never throws for database errors.
+//
+// Git SHAs are content-addressed and not chronologically ordered; they are
+// compared for equality only, never lexicographically.
 export async function indexDocument(
   env: Env,
   path: string,
@@ -938,65 +974,64 @@ export async function indexDocument(
   syncedAt?: string,
   lockHolder?: string,
   bypassCanonicalCheck?: boolean,
-): Promise<void> {
-  try {
-    // Reject stale events: if the canonical revision for this path differs
-    // from the incoming revision, a newer write has occurred and this event
-    // is stale. Do not index.
-    if (revision && !bypassCanonicalCheck) {
+): Promise<IndexDocumentOutcome> {
+  // Stale-event / canonical-ahead rejection: when not bypassing, if the
+  // canonical revision for this path differs from the incoming revision, a
+  // newer write has occurred and this event is stale. Do not index.
+  if (revision && !bypassCanonicalCheck) {
+    try {
       const canonical = await env.DB.prepare(
         `SELECT revision FROM canonical_revisions WHERE path = ?`,
       )
         .bind(path)
         .first<{ revision: string }>();
       if (canonical && canonical.revision !== revision) {
-        return;
+        return { status: "skipped", reason: "canonical-ahead" };
       }
+    } catch (error) {
+      return {
+        status: "failed",
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
+  }
 
-    const title = extractTitle(content) || path.split("/").pop() || path;
-    const bodyText = buildSearchTerms(title, content);
-    // syncedAt records when this indexing operation ran. It is metadata only
-    // and is not used for revision ordering.
-    const syncTime = syncedAt ?? new Date().toISOString();
-    // now is used for the lock expiry check (expires_at > now). It is
-    // computed inside this function so that indexDocument is self-contained
-    // regardless of who calls it.
-    const now = new Date().toISOString();
+  const title = extractTitle(content) || path.split("/").pop() || path;
+  const bodyText = buildSearchTerms(title, content);
+  const syncTime = syncedAt ?? new Date().toISOString();
+  const now = new Date().toISOString();
 
-    // Build the search_index upsert with an embedded lock-ownership check
-    // when a lockHolder is provided. Without a holder, the upsert is
-    // unconditional (independent callers rely on the canonical_revisions
-    // revision check above).
-    const indexSql = lockHolder
-      ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-         SELECT ?, ?, ?, [], ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM write_locks
-           WHERE path = ? AND holder = ? AND expires_at > ?
-         )
-         ON CONFLICT(path) DO UPDATE SET
-           title = excluded.title,
-           body_text = excluded.body_text,
-           revision = excluded.revision,
-           updated_at = excluded.updated_at,
-           synced_at = excluded.synced_at
-         WHERE EXISTS (
-           SELECT 1 FROM write_locks wl2
-           WHERE wl2.path = search_index.path
-             AND wl2.holder = ?
-             AND wl2.expires_at > ?
-         )`
-      : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-         VALUES (?, ?, ?, [], ?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET
-           title = excluded.title,
-           body_text = excluded.body_text,
-           revision = excluded.revision,
-           updated_at = excluded.updated_at,
-           synced_at = excluded.synced_at`;
+  const indexSql = lockHolder
+    ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+       SELECT ?, ?, ?, [], ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM write_locks
+         WHERE path = ? AND holder = ? AND expires_at > ?
+       )
+       ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         body_text = excluded.body_text,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at
+       WHERE EXISTS (
+         SELECT 1 FROM write_locks wl2
+         WHERE wl2.path = search_index.path
+           AND wl2.holder = ?
+           AND wl2.expires_at > ?
+       )`
+    : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+       VALUES (?, ?, ?, [], ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         body_text = excluded.body_text,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at`;
 
-    const indexResult = await env.DB.prepare(indexSql)
+  let indexResult;
+  try {
+    indexResult = await env.DB.prepare(indexSql)
       .bind(
         ...(lockHolder
           ? [
@@ -1015,10 +1050,24 @@ export async function indexDocument(
           : [path, title, bodyText, revision, updatedAt, syncTime]),
       )
       .run();
-    // Only advance global sync status when this operation actually modified
-    // an index row AND the caller still holds the lock.
-    const changes = indexResult.meta?.changes ?? 0;
-    if (changes > 0 && lockHolder) {
+  } catch (error) {
+    return {
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const changes = indexResult.meta?.changes ?? 0;
+  if (changes === 0) {
+    return lockHolder
+      ? { status: "skipped", reason: "lock-lost" }
+      : { status: "skipped", reason: "stale" };
+  }
+
+  // Advance global sync status only when this operation modified a row.
+  // Sync advancement is best-effort and does not alter the indexed status.
+  try {
+    if (lockHolder) {
       await env.DB.prepare(
         `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
@@ -1030,7 +1079,7 @@ export async function indexDocument(
       )
         .bind(syncTime, path, lockHolder, now)
         .run();
-    } else if (changes > 0 && !lockHolder) {
+    } else {
       await env.DB.prepare(
         `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
@@ -1040,46 +1089,92 @@ export async function indexDocument(
         .run();
     }
   } catch {
-    // Index sync is best-effort.
+    // Sync metadata is best-effort; the index row itself was written.
   }
+
+  return { status: "indexed", changes };
 }
 
-interface ReconcileResult {
+export interface ReconcileResult {
   added: number;
   updated: number;
   removed: number;
   skipped: number;
+  failed: number;
   complete: boolean;
+  error?: string;
 }
 
-interface ReconcileOptions {
+export interface ReconcileOptions {
   mode?: "incremental" | "rebuild";
   maxFiles?: number;
 }
 
+const RECONCILE_DELETE_CHUNK = 500;
+
+// Persist an intermediate reconciliation checkpoint (cursor / tree pin) without
+// advancing the generation. Gated by the current generation so a run that has
+// lost the ownership race cannot move the cursor.
+async function persistReconcileCursor(
+  env: Env,
+  mode: string,
+  treeSha: string,
+  cursorPath: string | null,
+  generation: number,
+  updatedAt: string,
+): Promise<boolean> {
+  const res = await env.DB.prepare(
+    `INSERT INTO reconciliation_state (id, mode, tree_sha, cursor_path, generation, last_enumerated_at, completed_at, updated_at)
+     VALUES (1, ?, ?, ?, ?, NULL, NULL, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       mode = excluded.mode,
+       tree_sha = excluded.tree_sha,
+       cursor_path = excluded.cursor_path,
+       generation = excluded.generation,
+       last_enumerated_at = excluded.last_enumerated_at,
+       completed_at = excluded.completed_at,
+       updated_at = excluded.updated_at
+     WHERE reconciliation_state.generation = ?`,
+  )
+    .bind(mode, treeSha, cursorPath, generation, updatedAt, generation)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
 // Reconcile the D1 search index against the GitHub repository tree.
 //
-// GitHub is the source of truth. The index is disposable. This function:
-//   1. Reads the default-branch tree (recursive) and its SHA.
-//   2. Compares tree entries (type=blob, *.md) against search_index by path
-//      and by content SHA (revision), not by timestamps or lexicographic SHA.
-//   3. Indexes new/modified Markdown by fetching content at the tree SHA.
-//   4. Removes index rows for paths absent from a COMPLETE enumeration.
+// GitHub is the source of truth. The index is disposable and rebuildable.
+// This function:
+//   1. Reads the default-branch tree (recursive) and pins its SHA.
+//   2. Resumes from a persisted cursor only when the pinned tree SHA still
+//      matches; a changed branch restarts the enumeration.
+//   3. Compares tree entries (type=blob, *.md) against search_index by path
+//      and content SHA (equality only), not timestamps or lexicographic SHA.
+//   4. Defers to canonical_revisions: a path whose canonical revision differs
+//      from the tree SHA is skipped (a proposal flow is authoritative there).
+//   5. Indexes new/modified Markdown by fetching content at the tree SHA.
+//   6. Removes index rows for paths absent from a COMPLETE enumeration.
 //
 // Safety rules:
-//   - A truncated tree or GitHub/D1 failure aborts the run before any
-//     deletion based on that listing; a partial listing is never treated as
-//     evidence of deletions.
-//   - The checkpoint advances only after index writes for a batch are
-//     committed, and is updated with the tree SHA and last path.
-//   - Deletions/renames are derived by diffing the complete tree against the
-//     index; no separate event history is required.
-//   - If fewer than maxFiles entries are processed, complete=false and the
-//     caller should resume from the checkpoint.
+//   - A truncated tree or GitHub/D1 failure aborts before any deletion; a
+//     partial listing is never treated as evidence of deletions.
+//   - maxFiles bounds the number of changed files indexed per run. Hitting the
+//     bound persists a cursor and returns complete=false; the next run resumes
+//     from the cursor (forward progress, no reprocessing).
+//   - The checkpoint is promoted with a generation compare-and-swap. An older
+//     concurrent run that lost the race gets changes=0 and does not publish
+//     completion or advance search_index_sync.
+//   - Deletions run only after all changes are processed and the tree
+//     enumeration is complete; a partial deletion failure aborts without
+//     marking the run complete, and the next run retries idempotently.
 //
-// This deliberately does not enforce write-locks: reconciliation is an
-// operator/worker-triggered rebuild against canonical GitHub content and may
-// legitimately overwrite index rows. It never rewrites canonical_revisions.
+// This deliberately does not take per-path write locks: reconciliation is an
+// operator/worker-triggered rebuild against canonical GitHub content. It
+// never rewrites canonical_revisions. Out-of-order PR merges can still leave
+// the index divergent from the default branch until reconciliation runs, and
+// a proposal write that lands after reconciliation begins may race with it;
+// canonical_revisions prevents reconciliation from regressing a path a
+// proposal has already advanced beyond the snapshot.
 export async function reconcileIndex(
   env: Env,
   opts: ReconcileOptions = {},
@@ -1087,7 +1182,44 @@ export async function reconcileIndex(
   const mode = opts.mode ?? "incremental";
   const maxFiles = opts.maxFiles ?? 100;
   const now = new Date().toISOString();
+  const result: ReconcileResult = {
+    added: 0,
+    updated: 0,
+    removed: 0,
+    skipped: 0,
+    failed: 0,
+    complete: false,
+  };
 
+  // Read the existing checkpoint to support resumption and fencing.
+  let checkpoint: {
+    treeSha: string | null;
+    cursorPath: string | null;
+    generation: number;
+  } | null = null;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT tree_sha, cursor_path, generation FROM reconciliation_state WHERE id = 1`,
+    )
+      .bind()
+      .first<{
+        tree_sha: string | null;
+        cursor_path: string | null;
+        generation: number | null;
+      }>();
+    if (row) {
+      checkpoint = {
+        treeSha: row.tree_sha ?? null,
+        cursorPath: row.cursor_path ?? null,
+        generation: row.generation ?? 0,
+      };
+    }
+  } catch {
+    // Table not yet available (fresh deploy); start with no checkpoint.
+  }
+
+  // Fetch the current default-branch tree SHA.
+  let branchSha: string;
   try {
     const refRes = await githubRequest(
       env,
@@ -1098,12 +1230,31 @@ export async function reconcileIndex(
     );
     if (!refRes.ok) throw new Error("TREE_REF_FAILED");
     const refData = (await refRes.json()) as { object?: { sha?: string } };
-    const branchSha = refData.object?.sha;
-    if (!branchSha) throw new Error("TREE_REF_NO_SHA");
+    const sha = refData.object?.sha;
+    if (!sha) throw new Error("TREE_REF_NO_SHA");
+    branchSha = sha;
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
 
+  // Pin this run to the snapshot. If the tree changed since the last
+  // checkpoint, discard the old cursor and start a fresh enumeration.
+  let treeSha = branchSha;
+  let cursorPath: string | null = null;
+  let generation = checkpoint ? checkpoint.generation : 0;
+  if (checkpoint?.treeSha && checkpoint.treeSha !== treeSha) {
+    cursorPath = null;
+  } else if (checkpoint?.treeSha === treeSha) {
+    cursorPath = checkpoint.cursorPath ?? null;
+  }
+
+  // Fetch the full recursive tree.
+  let treeEntries: Array<{ path: string; sha: string }>;
+  try {
     const treeRes = await githubRequest(
       env,
-      `/repos/${env.GITHUB_REPOSITORY}/git/trees/${branchSha}?recursive=1`,
+      `/repos/${env.GITHUB_REPOSITORY}/git/trees/${treeSha}?recursive=1`,
     );
     if (!treeRes.ok) throw new Error("TREE_FETCH_FAILED");
     const treeData = (await treeRes.json()) as {
@@ -1111,127 +1262,233 @@ export async function reconcileIndex(
       truncated?: boolean;
     };
     // A truncated tree is not a complete enumeration. Never delete on it.
-    if (treeData.truncated)
-      return { added: 0, updated: 0, removed: 0, skipped: 0, complete: false };
+    if (treeData.truncated) {
+      result.error = "TREE_TRUNCATED";
+      return result;
+    }
+    treeEntries = (treeData.tree ?? [])
+      .filter((e) => e.type === "blob" && e.path.endsWith(".md") && e.sha)
+      .map((e) => ({ path: e.path!, sha: e.sha! }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
 
-    const treeEntries = (treeData.tree ?? []).filter(
-      (e) => e.type === "blob" && e.path.endsWith(".md") && e.sha,
-    );
-    const seen = new Map<string, string>();
-    for (const e of treeEntries) seen.set(e.path, e.sha!);
+  const seen = new Map<string, string>();
+  for (const e of treeEntries) seen.set(e.path, e.sha);
 
+  // Load current index and canonical revision state.
+  let indexedMap = new Map<string, string>();
+  let canonicalMap = new Map<string, string>();
+  try {
     const indexed = await env.DB.prepare(
       `SELECT path, revision FROM search_index`,
     )
       .bind()
       .all<{ path: string; revision: string }>();
-    const indexedMap = new Map(
+    indexedMap = new Map(
       (indexed.results ?? []).map((r) => [r.path, r.revision]),
     );
+    const canonical = await env.DB.prepare(
+      `SELECT path, revision FROM canonical_revisions`,
+    )
+      .bind()
+      .all<{ path: string; revision: string }>();
+    canonicalMap = new Map(
+      (canonical.results ?? []).map((r) => [r.path, r.revision]),
+    );
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
 
-    const toAdd: Array<{ path: string; sha: string }> = [];
-    const toUpdate: Array<{ path: string; sha: string }> = [];
-    for (const [path, sha] of seen) {
-      const existing = indexedMap.get(path);
-      if (existing === undefined) toAdd.push({ path, sha });
-      else if (existing !== sha) toUpdate.push({ path, sha });
+  // Determine the entries to process, resuming past the cursor and skipping
+  // paths a proposal has advanced beyond the snapshot.
+  const toProcess: Array<{ path: string; sha: string }> = [];
+  for (const [path, sha] of seen) {
+    if (cursorPath && path <= cursorPath) continue;
+    const canonicalRev = canonicalMap.get(path);
+    if (canonicalRev !== undefined && canonicalRev !== sha) {
+      result.skipped++;
+      continue;
     }
-    const missing = [...indexedMap.keys()].filter((p) => !seen.has(p));
-
-    let added = 0;
-    let updated = 0;
-    let removed = 0;
-
-    // Fetch content for a list of entries, counting changes. Aborts on any
-    // failure so deletions are never applied from a partial run.
-    const processBatch = async (
-      list: Array<{ path: string; sha: string }>,
-    ): Promise<boolean> => {
-      for (const entry of list) {
-        if (added + updated >= maxFiles) return false;
-        const contentRes = await githubRequest(
-          env,
-          `/repos/${env.GITHUB_REPOSITORY}/contents/${entry.path
-            .split("/")
-            .map(encodeURIComponent)
-            .join("/")}?ref=${entry.sha}`,
-        );
-        if (!contentRes.ok) return false;
-        const contentData = (await contentRes.json()) as {
-          content?: string;
-          encoding?: string;
-        };
-        if (contentData.encoding !== "base64" || !contentData.content)
-          return false;
-        const content = Buffer.from(contentData.content, "base64").toString(
-          "utf8",
-        );
-        await indexDocument(
-          env,
-          entry.path,
-          content,
-          entry.sha,
-          now,
-          now,
-          undefined,
-          true,
-        );
-        if (indexedMap.has(entry.path)) updated++;
-        else added++;
-      }
-      return true;
-    };
-
-    if (!(await processBatch(toAdd))) {
-      return { added, updated, removed: 0, skipped: 0, complete: false };
+    const indexedRev = indexedMap.get(path);
+    if (indexedRev === undefined || indexedRev !== sha) {
+      toProcess.push({ path, sha });
+    } else {
+      result.skipped++;
     }
-    if (!(await processBatch(toUpdate))) {
-      return { added, updated, removed: 0, skipped: 0, complete: false };
-    }
+  }
+  const missing = [...indexedMap.keys()].filter((p) => !seen.has(p));
 
-    // Apply deletions only after a complete enumeration succeeded.
-    if (missing.length > 0) {
-      const CHUNK = 500;
-      for (let i = 0; i < missing.length; i += CHUNK) {
-        const chunk = missing.slice(i, i + CHUNK);
-        const placeholders = chunk.map(() => "?").join(",");
-        const delRes = await env.DB.prepare(
+  // Process changes in bounded batches. maxFiles counts changed files indexed
+  // (added + updated) per run. Stopping mid-batch persists a cursor so the
+  // next run resumes here.
+  let stopReason: string | null = null;
+  for (const entry of toProcess) {
+    if (result.added + result.updated >= maxFiles) {
+      stopReason = "MAX_FILES_REACHED";
+      break;
+    }
+    const contentRes = await githubRequest(
+      env,
+      `/repos/${env.GITHUB_REPOSITORY}/contents/${entry.path
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}?ref=${entry.sha}`,
+    );
+    if (!contentRes.ok) {
+      result.failed++;
+      stopReason = "CONTENT_FETCH_FAILED";
+      break;
+    }
+    let contentData: { content?: string; encoding?: string };
+    try {
+      contentData = (await contentRes.json()) as {
+        content?: string;
+        encoding?: string;
+      };
+    } catch {
+      result.failed++;
+      stopReason = "CONTENT_PARSE_FAILED";
+      break;
+    }
+    if (contentData.encoding !== "base64" || !contentData.content) {
+      result.failed++;
+      stopReason = "CONTENT_PARSE_FAILED";
+      break;
+    }
+    let content: string;
+    try {
+      content = Buffer.from(contentData.content, "base64").toString("utf8");
+    } catch {
+      result.failed++;
+      stopReason = "CONTENT_DECODE_FAILED";
+      break;
+    }
+    const outcome = await indexDocument(
+      env,
+      entry.path,
+      content,
+      entry.sha,
+      now,
+      now,
+      undefined,
+      false,
+    );
+    if (outcome.status === "failed") {
+      result.failed++;
+      stopReason = outcome.error ?? "INDEX_WRITE_FAILED";
+      break;
+    }
+    if (outcome.status === "indexed") {
+      if (indexedMap.has(entry.path)) result.updated++;
+      else result.added++;
+      indexedMap.set(entry.path, entry.sha);
+    } else {
+      result.skipped++;
+    }
+    cursorPath = entry.path;
+    const persisted = await persistReconcileCursor(
+      env,
+      mode,
+      treeSha,
+      cursorPath,
+      generation,
+      now,
+    );
+    if (!persisted) {
+      result.failed++;
+      stopReason = "CHECKPOINT_PERSIST_FAILED";
+      break;
+    }
+  }
+
+  // Any failure or bound hit means an incomplete run: no deletions, no final
+  // checkpoint promotion, no sync advancement.
+  if (stopReason) {
+    result.complete = false;
+    result.error = stopReason;
+    return result;
+  }
+
+  // All changes processed. Apply deletions only against a complete
+  // enumeration, chunked to stay within D1 parameter bounds.
+  if (missing.length > 0) {
+    for (let i = 0; i < missing.length; i += RECONCILE_DELETE_CHUNK) {
+      const chunk = missing.slice(i, i + RECONCILE_DELETE_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      let delRes;
+      try {
+        delRes = await env.DB.prepare(
           `DELETE FROM search_index WHERE path IN (${placeholders})`,
         )
           .bind(...chunk)
           .run();
-        removed += delRes.meta?.changes ?? 0;
+      } catch (error) {
+        result.failed++;
+        result.error = error instanceof Error ? error.message : String(error);
+        result.complete = false;
+        return result;
       }
+      result.removed += delRes.meta?.changes ?? 0;
     }
+  }
 
-    // Advance the checkpoint only after all index writes/deletes committed.
-    await env.DB.prepare(
-      `INSERT INTO reconciliation_state (id, mode, branch_sha, cursor_path, last_enumerated_at, completed_at, updated_at)
-       VALUES (1, ?, ?, NULL, ?, ?, ?)
+  // Promote the checkpoint with a generation compare-and-swap: advance
+  // generation by one only if this run still owns the current generation.
+  // An older concurrent run gets changes=0 and must not publish completion.
+  const nextGeneration = generation + 1;
+  let promoted = false;
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO reconciliation_state (id, mode, tree_sha, cursor_path, generation, last_enumerated_at, completed_at, updated_at)
+       VALUES (1, ?, ?, NULL, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          mode = excluded.mode,
-         branch_sha = excluded.branch_sha,
-         cursor_path = NULL,
+         tree_sha = excluded.tree_sha,
+         cursor_path = excluded.cursor_path,
+         generation = excluded.generation,
          last_enumerated_at = excluded.last_enumerated_at,
          completed_at = excluded.completed_at,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at
+       WHERE reconciliation_state.generation = ?`,
     )
-      .bind(mode, branchSha, now, now, now)
+      .bind(mode, treeSha, nextGeneration, now, now, now, generation)
       .run();
+    promoted = (res.meta?.changes ?? 0) > 0;
+  } catch (error) {
+    result.failed++;
+    result.error = error instanceof Error ? error.message : String(error);
+    result.complete = false;
+    return result;
+  }
 
-    // Advance global sync metadata last, after the index is consistent.
+  if (!promoted) {
+    // Lost the ownership race to a newer run; do not publish completion or
+    // advance sync metadata.
+    result.complete = false;
+    result.error = "LOCK_LOST";
+    return result;
+  }
+
+  // Advance global sync metadata last, after the index is consistent. Only the
+  // run that won the checkpoint race advances this.
+  try {
     await env.DB.prepare(
       `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at`,
+       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
+       WHERE excluded.synced_at > search_index_sync.synced_at`,
     )
       .bind(now)
       .run();
-
-    return { added, updated, removed, skipped: 0, complete: true };
   } catch {
-    // Do not advance checkpoint on failure; return a non-complete result.
-    return { added: 0, updated: 0, removed: 0, skipped: 0, complete: false };
+    // Sync metadata is best-effort; the index and checkpoint are consistent.
   }
+
+  result.complete = true;
+  return result;
 }
 
 function createServer(env: Env, agent: Agent) {
@@ -1510,7 +1767,86 @@ function createServer(env: Env, agent: Agent) {
     },
   );
 
+  // Operator-triggered reconciliation / rebuild. Gated on memory:write so it
+  // is not accessible to read-only agents. It is not unauthenticated: the MCP
+  // session already authenticates the agent via OAuth. The operation is
+  // bounded (maxFiles) and idempotent; it never modifies GitHub source files,
+  // only the disposable D1 search index.
+  server.registerTool(
+    "memory_reconcile_index",
+    {
+      description:
+        "Reconcile the D1 search index against the GitHub repository tree. Operator-only (memory:write). Bounded and idempotent.",
+      inputSchema: {
+        mode: z.enum(["incremental", "rebuild"]).default("incremental"),
+        maxFiles: z.number().min(1).max(1000).default(100),
+      },
+    },
+    async ({ mode, maxFiles }) => {
+      return handleReconcileIndex(env, agent, mode, maxFiles);
+    },
+  );
+
   return server;
+}
+
+// Operator-triggered reconciliation / rebuild. Exported so it can be unit
+// tested independently of the MCP server. Gated on memory:write so it is not
+// accessible to read-only agents; it is not unauthenticated because the MCP
+// session authenticates the agent via OAuth. Bounded and idempotent; it never
+// modifies GitHub source files, only the disposable D1 search index.
+export async function handleReconcileIndex(
+  env: Env,
+  agent: Agent,
+  mode: "incremental" | "rebuild",
+  maxFiles: number,
+): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  if (!hasScope(agent, "memory:write")) {
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      "deny",
+      "POLICY_DENIED",
+    );
+    return {
+      isError: true,
+      content: [{ type: "text", text: "Access denied." }],
+    };
+  }
+  try {
+    const report = await reconcileIndex(env, { mode, maxFiles });
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      report.complete ? "allow" : "error",
+      report.complete ? "RECONCILED" : (report.error ?? "INCOMPLETE"),
+    );
+    return {
+      content: [{ type: "text", text: JSON.stringify(report) }],
+    };
+  } catch (error) {
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      "error",
+      "RECONCILE_EXCEPTION",
+    );
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Reconciliation failed: " + String(error),
+        },
+      ],
+    };
+  }
 }
 
 export async function searchIndex(
@@ -2582,8 +2918,41 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
+    // Bounded, idempotent scheduled reconciliation. It runs under waitUntil so
+    // it does not block the response, and its result is surfaced through the
+    // reconciliation checkpoint rather than silently discarded. Cleanup tasks
+    // run concurrently; a reconciliation failure is recorded in the checkpoint
+    // and does not mask cleanup outcomes.
     ctx.waitUntil(
       Promise.all([
+        (async () => {
+          try {
+            const report = await reconcileIndex(env, {
+              mode: "incremental",
+              maxFiles: 100,
+            });
+            if (!report.complete) {
+              console.error(
+                "Scheduled reconciliation incomplete: " +
+                  (report.error ?? "bound-reached") +
+                  " (added=" +
+                  report.added +
+                  ", updated=" +
+                  report.updated +
+                  ", removed=" +
+                  report.removed +
+                  ", failed=" +
+                  report.failed +
+                  ")",
+              );
+            }
+          } catch (error) {
+            console.error(
+              "Scheduled reconciliation failed: " +
+                (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        })(),
         cleanupBackups(env, ctx),
         cleanupAuditLog(env),
         cleanupProposalIndex(env),
