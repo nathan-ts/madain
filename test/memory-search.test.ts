@@ -470,9 +470,12 @@ describe("searchIndex bounded candidate retrieval", () => {
     expect(parsed.budget_exhausted).toBe(true);
   });
 
-  it("stops scanning once 50 authorized results are found", async () => {
-    // 50 accessible matches followed by 2000 inaccessible matches. The scan
-    // should stop after finding 50 results, not scan all 2050 candidates.
+  it("collects the full bounded pool up to the ceiling instead of stopping at 50", async () => {
+    // 50 accessible matches followed by 2000 inaccessible matches. The pool is
+    // no longer truncated at 50 authorized rows: scanning continues to the
+    // 1000-candidate ceiling, so candidates_scanned reflects the full bounded
+    // pool scan and budget_exhausted is reported when the ceiling is hit
+    // before the index is exhausted.
     const accessible50 = Array.from({ length: 50 }, (_, i) => ({
       path: `agent-a/visible-${i}.md`,
       title: `Visible ${i}`,
@@ -487,10 +490,10 @@ describe("searchIndex bounded candidate retrieval", () => {
     const result = await searchIndex(mockDb(indexed50), agent, "notes");
     const parsed = JSON.parse((result.content![0] as any).text);
     expect(parsed.count).toBe(50);
-    // A full page of 100 candidates is fetched; 50 accessible results are
-    // found within it. The scan stops after this page.
-    expect(parsed.candidates_scanned).toBe(100);
-    expect(parsed.budget_exhausted).toBe(false);
+    // The full bounded pool (1000-row ceiling) was scanned, not truncated at
+    // 50 authorized results; the ceiling was reached before the index ended.
+    expect(parsed.candidates_scanned).toBe(1000);
+    expect(parsed.budget_exhausted).toBe(true);
   });
 
   it("unauthorized results never appear in output", async () => {

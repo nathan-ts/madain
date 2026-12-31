@@ -240,6 +240,136 @@ describe("lexical ranking (corpus-driven)", () => {
     expect(parsed.results[0].path).toBe("agent-a/preferences-guide.md");
   });
 
+  it("ranks over the full bounded pool, not just the first 50 in recency order", async () => {
+    // 55 weak body-only matches (newest) + 5 strong title/H1 matches (older).
+    // A truncation-at-50 implementation would collect only the weak rows (the
+    // first 50 authorized in recency order) and never consider the older
+    // strong matches, so the strong docs must still surface and outrank them.
+    const weak = Array.from({ length: 55 }, (_, i) => ({
+      path: `agent-a/weak-${i}.md`,
+      title: "Notes",
+      body_text: "alpha",
+      tags_json: "[]",
+      updated_at: "2026-12-30T00:00:00Z",
+    }));
+    const strong = Array.from({ length: 5 }, (_, i) => ({
+      path: `agent-a/strong-${i}.md`,
+      title: "Alpha",
+      body_text: "unrelated prose",
+      tags_json: "[]",
+      updated_at: "2026-12-01T00:00:00Z",
+    }));
+    const result = await searchIndex(
+      makeDb([...weak, ...strong]),
+      agent,
+      "alpha",
+    );
+    const parsed = JSON.parse((result.content![0] as any).text);
+    // The full 60-row authorized pool was scanned, not truncated at 50.
+    expect(parsed.candidates_scanned).toBe(60);
+    // The older strong (title/H1) matches outrank the weak body-only matches
+    // and all five appear in the results.
+    expect(parsed.results[0].path).toBe("agent-a/strong-0.md");
+    const strongPaths = parsed.results
+      .map((r: any) => r.path)
+      .filter((p: string) => p.startsWith("agent-a/strong-"));
+    expect(strongPaths.length).toBe(5);
+  });
+
+  it("isolated path: prefix rule does not leak into a sibling root", async () => {
+    // "agent-a2/leak.md" is a strong match but sits under a sibling root that
+    // the "agent-a" prefix rule must not grant access to (prefix boundary is
+    // "agent-a/", not "agent-a"). It must not enter the ranked pool or
+    // displace legitimate accessible results.
+    const leak: Doc = {
+      path: "agent-a2/leak.md",
+      title: "Preferences",
+      body_text: "preferences guide",
+      tags_json: "[]",
+      updated_at: "2026-03-01T00:00:00Z",
+    };
+    const result = await searchIndex(
+      makeDb([...docs, leak]),
+      agent,
+      "preferences",
+    );
+    const parsed = JSON.parse((result.content![0] as any).text);
+    expect(parsed.results.some((r: any) => r.path === "agent-a2/leak.md")).toBe(
+      false,
+    );
+    // Legitimate accessible results are unaffected by the excluded sibling.
+    expect(parsed.results[0].path).toBe("agent-a/preferences-guide.md");
+  });
+
+  it("heading: H1 title match ranks above a body-only match", async () => {
+    // The H1 becomes the indexed title (weight 3). A title/H1 match must beat
+    // a body-only prose match even when the body-only doc is newer.
+    const headingDoc: Doc = {
+      path: "agent-a/heading-doc.md",
+      title: "Preferences",
+      body_text: "some unrelated prose",
+      tags_json: "[]",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const bodyDoc: Doc = {
+      path: "agent-a/body-doc.md",
+      title: "Notes",
+      body_text: "preferences appear in the prose",
+      tags_json: "[]",
+      updated_at: "2026-06-01T00:00:00Z",
+    };
+    const result = await searchIndex(
+      makeDb([headingDoc, bodyDoc]),
+      agent,
+      "preferences",
+    );
+    const parsed = JSON.parse((result.content![0] as any).text);
+    expect(parsed.results[0].path).toBe("agent-a/heading-doc.md");
+  });
+
+  it("protected candidate: a higher-scoring protected doc is excluded from the pool", async () => {
+    // The protected candidate is the strongest match (title + body + tag + exact
+    // phrase) but must not enter the ranked pool. Among accessible candidates
+    // the best one still surfaces first, and a lower-scoring accessible match
+    // remains, proving the pool was filtered rather than truncated.
+    const protectedTop: Doc = {
+      path: "agent-a/private/secret.md",
+      title: "Preferences",
+      body_text: "preferences guide",
+      tags_json: '["preferences"]',
+      updated_at: "2026-05-01T00:00:00Z",
+    };
+    const accessibleTop: Doc = {
+      path: "agent-a/visible-guide.md",
+      title: "Guide",
+      body_text: "preferences guide",
+      tags_json: "[]",
+      updated_at: "2026-02-01T00:00:00Z",
+    };
+    const accessibleLow: Doc = {
+      path: "agent-a/low-note.md",
+      title: "Notes",
+      body_text: "preferences and guide separately",
+      tags_json: "[]",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const result = await searchIndex(
+      makeDb([protectedTop, accessibleTop, accessibleLow]),
+      agent,
+      "preferences guide",
+    );
+    const parsed = JSON.parse((result.content![0] as any).text);
+    expect(
+      parsed.results.some((r: any) => r.path === "agent-a/private/secret.md"),
+    ).toBe(false);
+    // Best accessible candidate first, lower-scoring accessible second; the
+    // protected candidate is absent rather than replacing either.
+    expect(parsed.results.map((r: any) => r.path)).toEqual([
+      "agent-a/visible-guide.md",
+      "agent-a/low-note.md",
+    ]);
+  });
+
   it("corpus weights are documented and deterministic", async () => {
     // Re-running identical input must produce identical ordering.
     const once = await searchIndex(makeDb(docs), agent, "preferences");

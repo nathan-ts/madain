@@ -2052,13 +2052,16 @@ export async function searchIndex(
 
     // Path authorization cannot be fully expressed in SQL (prefix matching,
     // deny lists, wildcard agents), so candidates are retrieved from the
-    // index and filtered in code. Retrieval is paginated with a hard
-    // candidate budget. NOTE: the candidate count is bounded, but the
-    // underlying SQLite execution work is not strictly bounded: LIKE
-    // matching scans rows and OFFSET pagination requires scanning and
-    // discarding rows before each offset. results are never silently
-    // truncated as though exhaustive; budget_exhausted reports when the
-    // candidate cap was reached before enough authorized results were found.
+    // index and filtered in code. Retrieval is paginated and scans the full
+    // bounded candidate pool up to MAX_CANDIDATES (the 1000-candidate ceiling)
+    // before ranking, so ranking is not limited to the first RESULT_LIMIT
+    // authorized rows in retrieval order. NOTE: the candidate count is
+    // bounded, but the underlying SQLite execution work is not strictly
+    // bounded: LIKE matching scans rows and OFFSET pagination requires
+    // scanning and discarding rows before each offset. Results are never
+    // silently truncated as though exhaustive; budget_exhausted reports when
+    // the scan ceiling was reached before the index was exhausted (the ranked
+    // pool may then be incomplete relative to the full corpus).
     const PAGE_SIZE = 100;
     const MAX_CANDIDATES = 1000;
     const RESULT_LIMIT = 50;
@@ -2079,8 +2082,8 @@ export async function searchIndex(
 
     let offset = 0;
     let candidatesScanned = 0;
-    let budgetExhausted = false;
-    const visible: Array<{
+    let reachedEnd = false;
+    const pool: Array<{
       path: string;
       title: string;
       body_text: string;
@@ -2088,11 +2091,16 @@ export async function searchIndex(
       updated_at: string;
       score: number;
     }> = [];
+    let budgetExhausted = false;
 
-    while (
-      visible.length < RESULT_LIMIT &&
-      candidatesScanned < MAX_CANDIDATES
-    ) {
+    // Collect the full bounded candidate pool: every authorized candidate seen
+    // while scanning up to MAX_CANDIDATES rows (in PAGE_SIZE pages), stopping
+    // only when the index is exhausted. Ranking operates over this entire pool
+    // rather than the first RESULT_LIMIT authorized rows in retrieval order, so
+    // a highly relevant document that is older than the newest RESULT_LIMIT
+    // matches is still considered. Authorization is still applied per candidate
+    // as rows are collected; protected paths never enter the pool.
+    while (candidatesScanned < MAX_CANDIDATES) {
       const pageResult = await env.DB.prepare(`${baseSql} LIMIT ? OFFSET ?`)
         .bind(...params, PAGE_SIZE, offset)
         .all<{
@@ -2104,13 +2112,15 @@ export async function searchIndex(
         }>();
       if (!pageResult.success) throw new Error("SEARCH_FAILED");
       const pageRows = pageResult.results;
-      if (pageRows.length === 0) break;
+      if (pageRows.length === 0) {
+        reachedEnd = true;
+        break;
+      }
       candidatesScanned += pageRows.length;
       offset += PAGE_SIZE;
       for (const row of pageRows) {
-        if (visible.length >= RESULT_LIMIT) break;
         if (canAccess(agent, row.path, "read", rules)) {
-          visible.push({
+          pool.push({
             path: row.path,
             title: row.title,
             body_text: row.body_text ?? "",
@@ -2120,14 +2130,22 @@ export async function searchIndex(
           });
         }
       }
-      if (pageRows.length < PAGE_SIZE) break;
+      if (pageRows.length < PAGE_SIZE) {
+        reachedEnd = true;
+        break;
+      }
     }
+    // budget_exhausted means the 1000-row scan ceiling was hit before the
+    // index was exhausted, so the ranked pool (and thus results) may be
+    // incomplete relative to the full corpus. It is not an error.
+    budgetExhausted = !reachedEnd && candidatesScanned >= MAX_CANDIDATES;
 
-    // Lexical relevance scoring (deterministic). Authorization already
-    // happened during candidate collection, so protected paths never reach here.
+    // Lexical relevance scoring (deterministic) over the full bounded pool.
+    // Authorization already happened during collection, so protected paths
+    // never reach here.
     const phrase = boundedTerms.join(" ").toLowerCase();
     const isPhrase = boundedTerms.length >= 2;
-    for (const c of visible) {
+    for (const c of pool) {
       let score = 0;
       const titleLower = c.title.toLowerCase();
       const pathLower = c.path.toLowerCase();
@@ -2154,17 +2172,17 @@ export async function searchIndex(
       }
       c.score = score;
     }
-    // Sort by score desc, then recency (updated_at) desc, then path asc for
-    // deterministic ordering of otherwise identical candidates.
-    visible.sort((a, b) => {
+    // Sort the full pool by score desc, then recency (updated_at) desc, then
+    // path asc for deterministic ordering of otherwise identical candidates.
+    pool.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       if (a.updated_at !== b.updated_at)
         return a.updated_at < b.updated_at ? 1 : -1;
       return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
     });
 
-    budgetExhausted =
-      candidatesScanned >= MAX_CANDIDATES && visible.length < RESULT_LIMIT;
+    // Return the top RESULT_LIMIT of the fully ranked pool.
+    const results = pool.slice(0, RESULT_LIMIT);
 
     // Index staleness is measured against the last successful sync
     // timestamp, not against the age of the newest indexed document.
@@ -2185,8 +2203,8 @@ export async function searchIndex(
           text: JSON.stringify({
             query: q,
             index_stale: indexStale,
-            count: visible.length,
-            results: visible.map(({ path, title }) => ({ path, title })),
+            count: results.length,
+            results: results.map(({ path, title }) => ({ path, title })),
             candidates_scanned: candidatesScanned,
             budget_exhausted: budgetExhausted,
           }),

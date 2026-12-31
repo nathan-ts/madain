@@ -134,11 +134,14 @@ precisely; `index_stale` should be treated as advisory.
 - Result count: capped at 50 rows per call.
 - Execution: candidates are retrieved in pages of 100, ordered by
   `updated_at DESC`, with `LIMIT/OFFSET` pagination. Each page is filtered
-  by path policy. Scanning stops when 50 authorized results are found or the
-  candidate budget of 1000 is exhausted, whichever comes first.
+  by path policy. Scanning collects the full bounded candidate pool up to the
+  1000-candidate ceiling, stopping only when the index is exhausted, then
+  ranks that entire pool and returns the top 50. Ranking is therefore not
+  limited to the first 50 authorized rows in retrieval order.
 - Results are never silently truncated as though exhaustive. The response
   includes `candidates_scanned` and `budget_exhausted` so clients can detect
-  when the scan budget was reached before finding enough authorized results.
+  when the 1000-row scan ceiling was reached before the index was exhausted
+  (the ranked pool may then be incomplete relative to the full corpus).
 
 ### Completeness vs resource trade-off (honest)
 
@@ -152,9 +155,11 @@ Because path authorization cannot be fully expressed in SQL (prefix matching,
 deny lists, wildcard agents), candidates are filtered in code after retrieval.
 A fixed pre-authorization LIMIT could crowd out authorized results behind a
 large number of inaccessible matches. Paginated retrieval avoids this by
-continuing across pages until enough authorized results are found. When the
-budget is exhausted before 50 authorized results are found, `budget_exhausted`
-is `true` and results may be incomplete.
+continuing across pages and collecting the full bounded pool up to the 1000-row
+ceiling. Because the pool is ranked in full before the top 50 are returned, a
+highly relevant document that is older than the newest 50 authorized matches is
+still considered. When the 1000-row ceiling is reached before the index is
+exhausted, `budget_exhausted` is `true` and results may be incomplete.
 
 ## Stale / missing / unavailable index data
 
@@ -232,8 +237,10 @@ or lexicographic SHA ordering.
 ## Ranking (Stage 2)
 
 - Candidate retrieval: rows are ordered by `updated_at DESC`, and authorization
-  is applied per candidate after retrieval. Ranking is therefore lexical over
-  the authorized candidate set, not a global pre-ranking.
+  is applied per candidate after retrieval. The full bounded authorized pool
+  (within the 1000-candidate ceiling) is collected and ranked in full, then the
+  top 50 are returned — not just the first 50 authorized rows in retrieval
+  order. Ranking is lexical over that pool, not a global pre-ranking.
 - Lexical scoring (in `searchIndex`): per term, `title` (weight 3), `path`
   (2), exact body phrase (5), body whole-term (1), `tags` (2). A document's
   score is the sum of its term matches, with an exact-phrase boost when the
