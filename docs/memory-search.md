@@ -262,10 +262,15 @@ or lexicographic SHA ordering.
   score is the sum of its term matches, with an exact-phrase boost (+5)
   when the full query appears in the body or title. Matching is
   substring-based, consistent with candidate retrieval.
+- Headings: H2-H6 heading text is extracted separately (`extractHeadings`)
+  and stored in `search_index.headings` (migration `0015`), so it can be
+  weighted (2) independently of the title (first H1, weight 3). Heading
+  text is also folded into `body_text` for retrieval. The title boost is
+  not reused for headings.
 - Multi-term queries: all bounded terms must appear (AND) for a candidate to be
-  returned; terms are matched as whole words (`LIKE` with word-ish boundaries is
-  approximated by case-insensitive `LIKE` on the normalized text). Exact-phrase
-  boost is applied when the full query string appears in the body.
+  returned. Matching is substring-based (case-insensitive `LIKE %term%`), not
+  whole-word. The exact-phrase boost (+5) is applied when the full query string
+  appears in the title OR body.
 - Recency tie-break: when scores tie, `updated_at DESC` then `path ASC`
   (deterministic). Path is stable regardless of row order.
 - Scoring is lexical only. Semantic/vector retrieval (Stage 3) is out of scope.
