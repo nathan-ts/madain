@@ -239,8 +239,24 @@ describe("migration 0008 — legacy proposal backfill", () => {
     const db = newDb();
     applyMigrationsThrough(db, "0007_authorization_provenance.sql");
     seedAgent(db);
-    // Pre-populate proposal_dedup with a newer compact row for the same proposal_id.
-    applyMigration(db, "0008_compact_proposal_index.sql"); // creates table
+    // Seed the legacy proposal that the migration would otherwise backfill.
+    seedLegacyProposal(db, {
+      proposal_id: "prop-dup",
+      idempotency_key: "key-dup",
+      state: "pending",
+      pr_number: 99,
+      pr_url: "https://github.com/o/r/pull/99",
+    });
+
+    // Pre-populate proposal_dedup with a newer compact row for the same
+    // proposal_id BEFORE the migration's backfill runs. The table is created
+    // by a partial application of 0008 (CREATE TABLE + CREATE INDEX only),
+    // mirroring a prior migration run that created the table but never
+    // backfilled (e.g. an interrupted run).
+    const partialSql = readMigration("0008_compact_proposal_index.sql").split(
+      "-- Preserve existing proposal IDs",
+    )[0];
+    db.exec(partialSql);
     db.prepare(
       `INSERT INTO proposal_dedup (proposal_id, agent_id, idempotency_key, state, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -253,32 +269,17 @@ describe("migration 0008 — legacy proposal backfill", () => {
       "2026-01-02T00:00:00.000Z",
     );
 
-    // Now seed a legacy proposal with the SAME proposal_id/idempotency_key but older state.
-    // Need proposals table to exist (it does, from 0004). Insert legacy row.
-    seedLegacyProposal(db, {
-      proposal_id: "prop-dup",
-      idempotency_key: "key-dup",
-      state: "pending",
-      pr_number: 99,
-      pr_url: "https://github.com/o/r/pull/99",
-    });
-
-    // Re-run the backfill portion (INSERT OR IGNORE) manually to simulate re-migration.
-    db.exec(
-      `INSERT OR IGNORE INTO proposal_dedup (
-         proposal_id, agent_id, idempotency_key, authorization_rule_ids_json,
-         github_commit_sha, pr_number, pr_url, state, created_at, updated_at
-       )
-       SELECT proposal_id, agent_id, idempotency_key, authorization_rule_ids_json,
-              github_commit_sha, pr_number, pr_url, state, created_at, updated_at
-       FROM proposals
-       WHERE proposal_id = 'prop-dup'`,
-    );
+    // Now run the FULL migration 0008 (CREATE TABLE IF NOT EXISTS is a no-op,
+    // backfill uses INSERT OR IGNORE, delete runs).
+    applyMigration(db, "0008_compact_proposal_index.sql");
 
     const row = proposalDedupRows(db).find((r) => r.proposal_id === "prop-dup");
     // Existing newer row preserved (state remains dispatched, not overwritten to pending).
     expect(row.state).toBe("dispatched");
-    expect(row.pr_number).toBeNull(); // original compact row had null pr_number
+    // The pre-existing compact row had null pr_number; backfill must not overwrite it.
+    expect(row.pr_number).toBeNull();
+    // The legacy row had a PR and is therefore deleted from proposals.
+    expect(proposalsRows(db)).toHaveLength(0);
     db.close();
   });
 
