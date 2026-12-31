@@ -217,6 +217,45 @@ export function scanForSecrets(text: string): string[] {
 
 export { cleanupAuditLog, cleanupProposalIndex };
 
+// Find an existing open or merged PR whose body references proposalId by
+// listing the repository's PRs and matching the durable metadata JSON. This
+// recovers a PR that was created but whose D1 pr_number/pr_url write did not
+// complete, preventing a duplicate PR on retry. Returns null if none found.
+async function findExistingPrByProposalId(
+  env: Env,
+  repo: string,
+  proposalId: string,
+): Promise<{ number: number; html_url: string } | null> {
+  const needles = [
+    `"proposal_id": "${proposalId}"`,
+    `"proposal_id":"${proposalId}"`,
+    proposalId,
+  ];
+  for (const state of ["open", "closed"]) {
+    for (let page = 1; page <= 3; page++) {
+      const resp = await githubRequest(
+        env,
+        `/repos/${repo}/pulls?state=${state}&per_page=100&page=${page}`,
+      );
+      if (!resp.ok) continue;
+      const prs = (await resp.json()) as Array<{
+        number: number;
+        html_url?: string;
+        body?: string | null;
+      }>;
+      if (!Array.isArray(prs) || prs.length === 0) break;
+      for (const pr of prs) {
+        const body = pr.body ?? "";
+        if (needles.some((n) => body.includes(n))) {
+          return { number: pr.number, html_url: pr.html_url ?? "" };
+        }
+      }
+      if (prs.length < 100) break;
+    }
+  }
+  return null;
+}
+
 export async function proposeMemoryUpdate(
   env: Env,
   agent: Agent,
@@ -425,11 +464,13 @@ export async function proposeMemoryUpdate(
     }
 
     if (existing) {
+      // Terminal records are immutable. A non-terminal record with an
+      // existing PR (even if not dispatched) is handled by recovery below so
+      // it can be finalized rather than re-dispatched into a duplicate PR.
       const isTerminal =
         existing.state === "dispatched" || existing.state === "merged";
-      const prAlreadyExists = existing.pr_number != null;
 
-      if (isTerminal || prAlreadyExists) {
+      if (isTerminal) {
         await audit(
           env,
           agent.agent_id,
@@ -463,6 +504,30 @@ export async function proposeMemoryUpdate(
 
     const effectiveProposalId = (existing ?? {}).proposal_id ?? proposalId;
 
+    // PR crash-window recovery. When a non-terminal record already has PR
+    // metadata (window: persisted but not dispatched) or its PR exists but the
+    // metadata was not persisted (window: crash before pr_number/pr_url write),
+    // recover the existing PR from GitHub by proposal_id instead of creating a
+    // duplicate. If no existing PR is found and metadata is absent, fall back
+    // to creating a new PR.
+    let recoveredPr: { number: number; html_url: string } | null = null;
+    const existingIsTerminal =
+      existing?.state === "dispatched" || existing?.state === "merged";
+    if (existing && !existingIsTerminal) {
+      if (existing.pr_number == null) {
+        recoveredPr = await findExistingPrByProposalId(
+          env,
+          env.GITHUB_REPOSITORY,
+          effectiveProposalId,
+        );
+      } else {
+        recoveredPr = {
+          number: existing.pr_number,
+          html_url: existing.pr_url ?? "",
+        };
+      }
+    }
+
     // Acquire a per-path write lock before any GitHub write. This serializes
     // proposals for the same path so that invocation order cannot diverge from
     // GitHub commit completion order. The lock is held through the GitHub
@@ -491,183 +556,190 @@ export async function proposeMemoryUpdate(
     let prNumber: number = 0;
     let prUrl: string | null = null;
     try {
-      const repoResp = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY,
-      );
-      const repoData = (await repoResp.json()) as { default_branch?: string };
-      const defaultBranch = repoData.default_branch || "main";
-      const refResp = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
-      );
-      const refData = (await refResp.json()) as { object?: { sha?: string } };
-      const latestCommitSha = refData.object?.sha;
-      if (!latestCommitSha) {
-        await audit(
+      if (!recoveredPr) {
+        const repoResp = await githubRequest(
           env,
-          agent.agent_id,
-          "write",
-          canonical,
-          "error",
-          "FAILED_TO_GET_LATEST_COMMIT",
+          "/repos/" + env.GITHUB_REPOSITORY,
         );
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to get latest commit SHA." }],
-        };
-      }
-
-      const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-      const createRefBody = JSON.stringify({
-        ref: "refs/heads/" + newBranch,
-        sha: latestCommitSha,
-      });
-      const createRefResponse = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
-        { method: "POST", body: createRefBody },
-      );
-      if (!createRefResponse.ok) {
-        const errorText = await createRefResponse.text();
-        await audit(
+        const repoData = (await repoResp.json()) as { default_branch?: string };
+        const defaultBranch = repoData.default_branch || "main";
+        const refResp = await githubRequest(
           env,
-          agent.agent_id,
-          "write",
-          canonical,
-          "error",
-          "CREATE_BRANCH_FAILED",
+          "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
         );
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to create branch." }],
-        };
-      }
+        const refData = (await refResp.json()) as { object?: { sha?: string } };
+        const latestCommitSha = refData.object?.sha;
+        if (!latestCommitSha) {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "FAILED_TO_GET_LATEST_COMMIT",
+          );
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: "Failed to get latest commit SHA." },
+            ],
+          };
+        }
 
-      const contentB64 = btoa(unescape(encodeURIComponent(content)));
-      const putBody: Record<string, unknown> = {
-        message:
-          "Propose: " +
-          title.replace(/[\r\n]+/g, " ") +
-          "\n\nAgent: " +
-          agent.agent_id +
-          "\nRoot: " +
-          agent.root_path +
-          "\nPath: " +
-          canonical +
-          "\nBase-SHA: " +
-          (baseSha ?? "new-file") +
-          "\nAuthorization-Rule-IDs: " +
-          JSON.stringify(authorization.matchedRuleIds) +
-          "\nProposal-ID: " +
-          effectiveProposalId +
-          "\nSubmitted-At: " +
-          now,
-        content: contentB64,
-        branch: newBranch,
-      };
-      const fileResponse = await githubRequest(
-        env,
-        "/repos/" +
-          env.GITHUB_REPOSITORY +
-          "/contents/" +
-          canonical.split("/").map(encodeURIComponent).join("/"),
-        { method: "GET" },
-      );
-      let currentFileSha: string | null = null;
-      if (fileResponse.ok) {
-        const fileData = (await fileResponse.json()) as { sha?: string };
-        currentFileSha = fileData.sha ?? null;
-      }
-      if (currentFileSha) {
-        putBody["sha"] = currentFileSha;
-      }
-      const putResponse = await githubRequest(
-        env,
-        "/repos/" +
-          env.GITHUB_REPOSITORY +
-          "/contents/" +
-          canonical.split("/").map(encodeURIComponent).join("/"),
-        { method: "PUT", body: JSON.stringify(putBody) },
-      );
-      if (!putResponse.ok) {
-        const errorText = await putResponse.text();
-        await audit(
+        const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+        const createRefBody = JSON.stringify({
+          ref: "refs/heads/" + newBranch,
+          sha: latestCommitSha,
+        });
+        const createRefResponse = await githubRequest(
           env,
-          agent.agent_id,
-          "write",
-          canonical,
-          "error",
-          "WRITE_FILE_FAILED",
+          "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
+          { method: "POST", body: createRefBody },
         );
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to write file." }],
-        };
-      }
-      const putData = (await putResponse.json()) as {
-        commit?: { sha?: string };
-      };
-      commitSha = putData.commit?.sha ?? null;
+        if (!createRefResponse.ok) {
+          const errorText = await createRefResponse.text();
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "CREATE_BRANCH_FAILED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to create branch." }],
+          };
+        }
 
-      const prBody = JSON.stringify({
-        title: title,
-        head: newBranch,
-        base: defaultBranch,
-        body:
-          summary +
-          "\n\n---\n**Proposal metadata (durable archive):**\n\n```json\n" +
-          JSON.stringify(
-            {
-              proposal_id: effectiveProposalId,
-              submitted_at: now,
-              agent_id: agent.agent_id,
-              agent_root: agent.root_path,
-              title,
-              summary,
-              path: canonical,
-              base_sha: baseSha,
-              authorization_rule_ids: authorization.matchedRuleIds,
-              github_commit_sha: commitSha,
-            },
-            null,
-            2,
-          ) +
-          "\n```\n\nGitHub's PR and commit history are the durable record. " +
-          "The corresponding compact D1 idempotency/status record expires after 90 days.",
-      });
-      const prResponse = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
-        { method: "POST", body: prBody },
-      );
-      if (!prResponse.ok) {
-        const errorText = await prResponse.text();
-        await audit(
+        const contentB64 = btoa(unescape(encodeURIComponent(content)));
+        const putBody: Record<string, unknown> = {
+          message:
+            "Propose: " +
+            title.replace(/[\r\n]+/g, " ") +
+            "\n\nAgent: " +
+            agent.agent_id +
+            "\nRoot: " +
+            agent.root_path +
+            "\nPath: " +
+            canonical +
+            "\nBase-SHA: " +
+            (baseSha ?? "new-file") +
+            "\nAuthorization-Rule-IDs: " +
+            JSON.stringify(authorization.matchedRuleIds) +
+            "\nProposal-ID: " +
+            effectiveProposalId +
+            "\nSubmitted-At: " +
+            now,
+          content: contentB64,
+          branch: newBranch,
+        };
+        const fileResponse = await githubRequest(
           env,
-          agent.agent_id,
-          "write",
-          canonical,
-          "error",
-          "CREATE_PR_FAILED",
+          "/repos/" +
+            env.GITHUB_REPOSITORY +
+            "/contents/" +
+            canonical.split("/").map(encodeURIComponent).join("/"),
+          { method: "GET" },
         );
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to create pull request." }],
+        let currentFileSha: string | null = null;
+        if (fileResponse.ok) {
+          const fileData = (await fileResponse.json()) as { sha?: string };
+          currentFileSha = fileData.sha ?? null;
+        }
+        if (currentFileSha) {
+          putBody["sha"] = currentFileSha;
+        }
+        const putResponse = await githubRequest(
+          env,
+          "/repos/" +
+            env.GITHUB_REPOSITORY +
+            "/contents/" +
+            canonical.split("/").map(encodeURIComponent).join("/"),
+          { method: "PUT", body: JSON.stringify(putBody) },
+        );
+        if (!putResponse.ok) {
+          const errorText = await putResponse.text();
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "WRITE_FILE_FAILED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to write file." }],
+          };
+        }
+        const putData = (await putResponse.json()) as {
+          commit?: { sha?: string };
         };
-      }
-      const prData = (await prResponse.json()) as {
-        number?: number;
-        html_url?: string;
-      };
-      prNumber = prData.number ?? 0;
-      prUrl = prData.html_url ?? null;
+        commitSha = putData.commit?.sha ?? null;
 
-      await env.DB.prepare(
-        `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
-      )
-        .bind(prNumber, prUrl, now, effectiveProposalId)
-        .run();
+        const prBody = JSON.stringify({
+          title: title,
+          head: newBranch,
+          base: defaultBranch,
+          body:
+            summary +
+            "\n\n---\n**Proposal metadata (durable archive):**\n\n```json\n" +
+            JSON.stringify(
+              {
+                proposal_id: effectiveProposalId,
+                submitted_at: now,
+                agent_id: agent.agent_id,
+                agent_root: agent.root_path,
+                title,
+                summary,
+                path: canonical,
+                base_sha: baseSha,
+                authorization_rule_ids: authorization.matchedRuleIds,
+                github_commit_sha: commitSha,
+              },
+              null,
+              2,
+            ) +
+            "\n```\n\nGitHub's PR and commit history are the durable record. " +
+            "The corresponding compact D1 idempotency/status record expires after 90 days.",
+        });
+        const prResponse = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
+          { method: "POST", body: prBody },
+        );
+        if (!prResponse.ok) {
+          const errorText = await prResponse.text();
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "CREATE_PR_FAILED",
+          );
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Failed to create pull request." }],
+          };
+        }
+        const prData = (await prResponse.json()) as {
+          number?: number;
+          html_url?: string;
+        };
+        prNumber = prData.number ?? 0;
+        prUrl = prData.html_url ?? null;
+
+        await env.DB.prepare(
+          `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
+        )
+          .bind(prNumber, prUrl, now, effectiveProposalId)
+          .run();
+      } else {
+        prNumber = recoveredPr!.number;
+        prUrl = recoveredPr!.html_url;
+      }
 
       // Merge attempt is best-effort; the PR remains open for manual merge.
       try {
@@ -678,6 +750,13 @@ export async function proposeMemoryUpdate(
         );
       } catch {
         // Merge is best-effort; the PR remains open for manual merge.
+      }
+
+      // For a recovered PR that was not merged, the default-branch file sha is
+      // unavailable before the merge; fetch it afterward so canonical/index run
+      // once the merge lands (best-effort; residual lag is reconciled).
+      if (recoveredPr && commitSha == null) {
+        commitSha = await getFileSha(env, canonical);
       }
 
       await env.DB.prepare(
