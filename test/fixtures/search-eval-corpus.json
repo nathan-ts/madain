@@ -83,9 +83,7 @@
         "agent-a/settings/app-preferences.md",
         "agent-a/faq.md"
       ],
-      "protectedAbsent": [
-        "agent-a/private/secret.md"
-      ]
+      "protectedAbsent": ["agent-a/private/secret.md"]
     },
     {
       "query": "settings",
@@ -95,19 +93,13 @@
         "agent-a/preferences-guide.md",
         "agent-a/settings/notes.md"
       ],
-      "protectedAbsent": [
-        "agent-a/private/secret.md"
-      ]
+      "protectedAbsent": ["agent-a/private/secret.md"]
     },
     {
       "query": "notes",
       "description": "Path/title/tag boost the settings notes doc.",
-      "expectOrder": [
-        "agent-a/settings/notes.md"
-      ],
-      "protectedAbsent": [
-        "agent-a/private/secret.md"
-      ]
+      "expectOrder": ["agent-a/settings/notes.md"],
+      "protectedAbsent": ["agent-a/private/secret.md"]
     },
     {
       "query": "preferences settings",
@@ -116,29 +108,21 @@
         "agent-a/settings/app-preferences.md",
         "agent-a/preferences-guide.md"
       ],
-      "protectedAbsent": [
-        "agent-a/private/secret.md"
-      ]
+      "protectedAbsent": ["agent-a/private/secret.md"]
     },
     {
       "query": "zzz-no-match",
       "description": "No matches returns empty results.",
       "expectOrder": [],
-      "protectedAbsent": [
-        "agent-a/private/secret.md"
-      ]
+      "protectedAbsent": ["agent-a/private/secret.md"]
     },
     {
       "query": "pathonly",
-      "expectOrder": [
-        "agent-a/pathonly.md"
-      ]
+      "expectOrder": ["agent-a/pathonly.md"]
     },
     {
       "query": "headingonly",
-      "expectOrder": [
-        "agent-a/headingonly.md"
-      ]
+      "expectOrder": ["agent-a/headingonly.md"]
     }
   ]
 }
