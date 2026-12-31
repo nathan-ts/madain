@@ -41,6 +41,7 @@ const protectedRule: PathRule = {
 type Doc = {
   path: string;
   title: string;
+  headings?: string;
   body_text: string;
   tags_json: string;
   updated_at: string;
@@ -77,7 +78,13 @@ function makeDb(docs: Doc[]) {
                 } catch {
                   tags = [];
                 }
-                const hay = [d.body_text, d.title, ...tags]
+                const hay = [
+                  d.path,
+                  d.title,
+                  d.headings ?? "",
+                  d.body_text,
+                  ...tags,
+                ]
                   .join(" ")
                   .toLowerCase();
                 return terms.every((t) => hay.includes(t));
@@ -306,7 +313,8 @@ describe("lexical ranking (corpus-driven)", () => {
     // a body-only prose match even when the body-only doc is newer.
     const headingDoc: Doc = {
       path: "agent-a/heading-doc.md",
-      title: "Preferences",
+      title: "Notes",
+      headings: "Preferences",
       body_text: "some unrelated prose",
       tags_json: "[]",
       updated_at: "2026-01-01T00:00:00Z",
@@ -314,6 +322,7 @@ describe("lexical ranking (corpus-driven)", () => {
     const bodyDoc: Doc = {
       path: "agent-a/body-doc.md",
       title: "Notes",
+      headings: "",
       body_text: "preferences appear in the prose",
       tags_json: "[]",
       updated_at: "2026-06-01T00:00:00Z",
@@ -368,6 +377,21 @@ describe("lexical ranking (corpus-driven)", () => {
       "agent-a/visible-guide.md",
       "agent-a/low-note.md",
     ]);
+  });
+
+  it("path-only retrieval: a document matching only through its path is retrieved and ranked", async () => {
+    const pathOnly: Doc = {
+      path: "agent-a/pathonly.md",
+      title: "Notes",
+      headings: "",
+      body_text: "unrelated prose",
+      tags_json: "[]",
+      updated_at: "2026-02-01T00:00:00Z",
+    };
+    const result = await searchIndex(makeDb([pathOnly]), agent, "pathonly");
+    const parsed = JSON.parse((result.content![0] as any).text);
+    expect(parsed.count).toBe(1);
+    expect(parsed.results[0].path).toBe("agent-a/pathonly.md");
   });
 
   it("corpus weights are documented and deterministic", async () => {

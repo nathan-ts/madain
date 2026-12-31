@@ -813,6 +813,19 @@ export function extractTitle(content: string): string {
   return match ? match[1].trim() : "";
 }
 
+// Extract sub-heading text (H2-H6) so it can be weighted independently of
+// the title (first H1) and body terms. H1 is intentionally excluded because
+// it is already captured as the title. Headings are stored separately in
+// search_index.headings; they are also folded into body_text for retrieval.
+export function extractHeadings(content: string): string {
+  const matches = content.match(/^#{2,6}\s+(.+)$/gm);
+  if (!matches) return "";
+  return matches
+    .map((m) => m.replace(/^#{2,6}\s+/, "").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
 // Derive searchable terms from title + body: strip Markdown syntax, lowercase,
 // deduplicate. Stored in search_index.body_text for LIKE matching.
 export function buildSearchTerms(title: string, content: string): string {
@@ -998,19 +1011,21 @@ export async function indexDocument(
   }
 
   const title = extractTitle(content) || path.split("/").pop() || path;
+  const headings = extractHeadings(content);
   const bodyText = buildSearchTerms(title, content);
   const syncTime = syncedAt ?? new Date().toISOString();
   const now = new Date().toISOString();
 
   const indexSql = lockHolder
-    ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-       SELECT ?, ?, ?, [], ?, ?, ?
+    ? `INSERT INTO search_index (path, title, headings, body_text, tags_json, revision, updated_at, synced_at)
+       SELECT ?, ?, ?, ?, [], ?, ?, ?
        WHERE EXISTS (
          SELECT 1 FROM write_locks
          WHERE path = ? AND holder = ? AND expires_at > ?
        )
        ON CONFLICT(path) DO UPDATE SET
          title = excluded.title,
+         headings = excluded.headings,
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
@@ -1021,10 +1036,11 @@ export async function indexDocument(
            AND wl2.holder = ?
            AND wl2.expires_at > ?
        )`
-    : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-       VALUES (?, ?, ?, [], ?, ?, ?)
+    : `INSERT INTO search_index (path, title, headings, body_text, tags_json, revision, updated_at, synced_at)
+       VALUES (?, ?, ?, ?, [], ?, ?, ?)
        ON CONFLICT(path) DO UPDATE SET
          title = excluded.title,
+         headings = excluded.headings,
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
@@ -1038,6 +1054,7 @@ export async function indexDocument(
           ? [
               path,
               title,
+              headings,
               bodyText,
               revision,
               updatedAt,
@@ -1048,7 +1065,7 @@ export async function indexDocument(
               lockHolder,
               now,
             ]
-          : [path, title, bodyText, revision, updatedAt, syncTime]),
+          : [path, title, headings, bodyText, revision, updatedAt, syncTime]),
       )
       .run();
   } catch (error) {
@@ -2023,6 +2040,7 @@ export async function handleReconcileIndex(
 // easy to tune; do not add public config/API surface without a clear need.
 export const RANK_WEIGHTS = {
   title: 3,
+  heading: 2,
   path: 2,
   body: 1,
   tag: 2,
@@ -2066,16 +2084,17 @@ export async function searchIndex(
     const MAX_CANDIDATES = 1000;
     const RESULT_LIMIT = 50;
 
-    let baseSql = `SELECT path, title, body_text, tags_json, updated_at FROM search_index`;
+    let baseSql = `SELECT path, title, headings, body_text, tags_json, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (boundedTerms.length > 0) {
       const clauses = boundedTerms.map(
-        () => `(body_text LIKE ? OR title LIKE ? OR tags_json LIKE ?)`,
+        () =>
+          `(path LIKE ? OR title LIKE ? OR headings LIKE ? OR body_text LIKE ? OR tags_json LIKE ?)`,
       );
       baseSql += ` WHERE ${clauses.join(" AND ")}`;
       for (const term of boundedTerms) {
         const like = "%" + term + "%";
-        params.push(like, like, like);
+        params.push(like, like, like, like, like);
       }
     }
     baseSql += ` ORDER BY updated_at DESC`;
@@ -2086,6 +2105,7 @@ export async function searchIndex(
     const pool: Array<{
       path: string;
       title: string;
+      headings: string;
       body_text: string;
       tags_json: string;
       updated_at: string;
@@ -2106,6 +2126,7 @@ export async function searchIndex(
         .all<{
           path: string;
           title: string;
+          headings: string;
           body_text: string;
           tags_json: string;
           updated_at: string;
@@ -2123,6 +2144,7 @@ export async function searchIndex(
           pool.push({
             path: row.path,
             title: row.title,
+            headings: row.headings ?? "",
             body_text: row.body_text ?? "",
             tags_json: row.tags_json ?? "[]",
             updated_at: row.updated_at,
@@ -2149,6 +2171,7 @@ export async function searchIndex(
       let score = 0;
       const titleLower = c.title.toLowerCase();
       const pathLower = c.path.toLowerCase();
+      const headingsLower = (c.headings ?? "").toLowerCase();
       const bodyLower = c.body_text.toLowerCase();
       let tags: string[] = [];
       try {
@@ -2160,6 +2183,7 @@ export async function searchIndex(
       for (const term of boundedTerms) {
         const t = term.toLowerCase();
         if (titleLower.includes(t)) score += RANK_WEIGHTS.title;
+        if (headingsLower.includes(t)) score += RANK_WEIGHTS.heading;
         if (pathLower.includes(t)) score += RANK_WEIGHTS.path;
         if (bodyLower.includes(t)) score += RANK_WEIGHTS.body;
         if (tagsLower.some((tag) => tag.includes(t))) score += RANK_WEIGHTS.tag;

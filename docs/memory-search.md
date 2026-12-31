@@ -132,6 +132,9 @@ precisely; `index_stale` should be treated as advisory.
 - Query terms: capped at 5 terms; additional terms are ignored. This bounds
   the number of LIKE clauses and parameters.
 - Result count: capped at 50 rows per call.
+- Matching semantics: substring (case-insensitive `LIKE %term%` on path, title,
+  headings, body_text, and tags_json; scoring uses case-insensitive `includes`).
+  Terms are not tokenized, stemmed, or matched as whole words.
 - Execution: candidates are retrieved in pages of 100, ordered by
   `updated_at DESC`, with `LIMIT/OFFSET` pagination. Each page is filtered
   by path policy. Scanning collects the full bounded candidate pool up to the
@@ -160,6 +163,17 @@ ceiling. Because the pool is ranked in full before the top 50 are returned, a
 highly relevant document that is older than the newest 50 authorized matches is
 still considered. When the 1000-row ceiling is reached before the index is
 exhausted, `budget_exhausted` is `true` and results may be incomplete.
+
+Protected-candidate trade-off: `candidates_scanned` counts raw rows scanned
+(including protected/inaccessible rows) and the 1000-row ceiling applies to
+raw rows. Protected rows therefore do not appear in results or counts, but
+they can consume the scan ceiling and influence `candidates_scanned` and
+`budget_exhausted`. Strict non-influence would require an authorized-row
+ceiling (a materially different resource policy) or scanning beyond the
+ceiling; the smallest safe design keeping the current policy is to retain
+raw-row accounting (honest DB work) and document this trade-off. Proposed
+alternative for a future pass: report `candidates_scanned` as authorized-row
+count while keeping a separate raw-row ceiling for termination.
 
 ## Stale / missing / unavailable index data
 
@@ -237,14 +251,17 @@ or lexicographic SHA ordering.
 ## Ranking (Stage 2)
 
 - Candidate retrieval: rows are ordered by `updated_at DESC`, and authorization
-  is applied per candidate after retrieval. The full bounded authorized pool
-  (within the 1000-candidate ceiling) is collected and ranked in full, then the
-  top 50 are returned — not just the first 50 authorized rows in retrieval
-  order. Ranking is lexical over that pool, not a global pre-ranking.
-- Lexical scoring (in `searchIndex`): per term, `title` (weight 3), `path`
-  (2), exact body phrase (5), body whole-term (1), `tags` (2). A document's
-  score is the sum of its term matches, with an exact-phrase boost when the
-  full query appears in the body.
+  is applied per candidate after retrieval. The SQL predicate is
+  `(path OR title OR headings OR body_text OR tags_json) LIKE ?` per term,
+  combined with AND across terms. The full bounded authorized pool (within
+  the 1000-candidate ceiling) is collected and ranked in full, then the top
+  50 are returned. Ranking is lexical over that pool, not a global
+  pre-ranking.
+- Lexical scoring (in `searchIndex`): per term, `title` (weight 3),
+  `headings` (2), `path` (2), body substring (1), `tags` (2). A document's
+  score is the sum of its term matches, with an exact-phrase boost (+5)
+  when the full query appears in the body or title. Matching is
+  substring-based, consistent with candidate retrieval.
 - Multi-term queries: all bounded terms must appear (AND) for a candidate to be
   returned; terms are matched as whole words (`LIKE` with word-ish boundaries is
   approximated by case-insensitive `LIKE` on the normalized text). Exact-phrase

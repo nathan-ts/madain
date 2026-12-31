@@ -97,9 +97,9 @@ class ReconcileMockDb {
       if (this.throwOn.searchIndexInsert) {
         throw new Error("D1_WRITE_FAILED");
       }
-      // indexDocument (no lockHolder) binds: path, title, bodyText, revision, updatedAt, syncedAt
+      // indexDocument (no lockHolder) binds: path, title, headings, bodyText, revision, updatedAt, syncedAt
       const [path] = params as string[];
-      const [, , , revision] = params as string[];
+      const [, , , , revision] = params as string[];
       this.index.set(path, revision);
       return { success: true, meta: { changes: 1 } };
     }
