@@ -2,11 +2,16 @@
 
 ## Status
 
-Designed. Implementation is in progress: the `search_index` table schema
-(migrations `0009_search_index.sql`, `0010_search_index_sync_time.sql`, and
-`0011_canonical_revisions.sql`) and the `memory_search` MCP tool are defined
-below. Index synchronization, reconciliation/rebuild, and the full evaluation
-corpus remain follow-up work.
+Stage 1 implemented. The `search_index` table (migrations `0009_search_index.sql`,
+`0010_search_index_sync_time.sql`), `canonical_revisions` (migration
+`0011_canonical_revisions.sql`), `write_locks` (migration
+`0012_write_locks.sql`), and `reconciliation_state` (migration
+`0013_reconciliation_state.sql` plus lease columns in migration
+`0014_reconcile_lease.sql`) are defined. The `memory_search` MCP tool, the
+`memory_reconcile_index` operator tool, and the scheduled reconciliation worker
+are implemented. Index synchronization at proposal time and GitHub-to-D1
+reconciliation/rebuild are implemented and unit-tested; real Cloudflare D1
+concurrency verification remains outstanding.
 
 ## Purpose
 
@@ -185,26 +190,44 @@ GitHub REST API (`GET /git/ref/heads/<branch>` then
 `search_index` by **path and content SHA** (the tree SHA), never by timestamps
 or lexicographic SHA ordering.
 
+- **Lease:** each run acquires a reconciliation lease before any mutation. Only
+  one run may hold the lease at a time; a run that loses the lease (expiry or
+  a newer owner) aborts with `LOCK_LOST` and does not delete, index, or publish.
+- **Generation fencing:** the lease owner captures the current generation at
+  claim time. Every cursor persist and the final checkpoint promotion are
+  compare-and-swap guarded on that generation, so a run that lost the lease
+  cannot publish completion or advance sync metadata.
+- **Pinned snapshot:** the run pins the default-branch tree SHA and only processes
+  paths from that complete enumeration. A changed default branch restarts the
+  enumeration and discards the stale cursor.
+- **Canonical protection:** a path whose `canonical_revisions` revision differs
+  from the tree SHA is skipped (a proposal flow is authoritative there).
+  Reconciliation never mutates `canonical_revisions`.
 - **New/modified:** indexes each blob by fetching its content at the tree SHA,
-  writing `search_index` with the SHA as the revision (bypassing the per-event
-  canonical check so a full-tree pass can rebuild state).
+  writing `search_index` with the SHA as the revision (deferring to
+  `canonical_revisions`).
 - **Deleted/renamed:** paths present in `search_index` but absent from a
   **complete** enumeration are deleted. Renames propagate as delete+add.
+  Deletions are chunked (≤500 paths) and run only after a complete enumeration.
 - **Interruption/resume:** a truncated tree (`truncated: true`) or any GitHub/D1
-  error aborts before deletions; `reconciliation_state` advances only after all
-  index writes and deletes commit, and advances `search_index_sync` last. A
-  partial run is reported `complete: false`; the caller retries the whole tree
-  (the index is idempotent).
-- **Bounded:** `maxFiles` caps content fetches per run; deletions are chunked
-  (<=500 paths) to stay within D1 parameter limits.
+  error aborts before deletions. `reconciliation_state` persists `tree_sha`,
+  `cursor_path`, and `generation` after each successfully indexed file, so an
+  interrupted run resumes forward from the cursor on the next invocation.
+  `maxFiles` (default 100) caps content fetches per run; hitting the bound
+  persists a cursor and returns `complete: false` with `MAX_FILES_REACHED`.
+- **Sync publication:** `search_index_sync.synced_at` advances only after the
+  checkpoint is promoted, and only by the winning run. Per-row `indexDocument`
+  calls during reconciliation do not advance sync metadata.
+- **Partial failure:** a failure partway through may leave a mixed live index.
+  Reconciliation is idempotent and resumable, not transactional; it does not
+  guarantee preservation of a previous-generation index. Re-running converges
+  toward the current tree snapshot.
 - **Authorization:** reconciliation writes to the index but never changes
   authorization. Search results remain filtered by path policy at disclosure
-  time (`searchIndex` → `canAccess`), so protected paths are still withheld.
-- **Limitations:** this is a best-effort reconciliation; it does not merge
-  PR-merge ordering, does not update `canonical_revisions`, and does not
-  guarantee real D1 concurrency (mocked SQL in tests; no live D1 integration
-  harness). Out-of-order PR merges can still leave the index divergent from
-  the default branch until reconciliation runs.
+  time (`searchIndex` → `canAccess`).
+- **Limitations:** out-of-order PR merges can still leave the index divergent
+  from the default branch until reconciliation runs. Mocked SQL in tests is not
+  proof of real D1 concurrency; no live D1 integration harness exists.
 
 ## Tests (test/memory-search.test.ts)
 
