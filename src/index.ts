@@ -2019,6 +2019,16 @@ export async function handleReconcileIndex(
   }
 }
 
+// Centralized, tunable lexical ranking weights for memory_search. Keep these
+// easy to tune; do not add public config/API surface without a clear need.
+export const RANK_WEIGHTS = {
+  title: 3,
+  path: 2,
+  body: 1,
+  tag: 2,
+  phrase: 5,
+};
+
 export async function searchIndex(
   env: Env,
   agent: Agent,
@@ -2053,16 +2063,16 @@ export async function searchIndex(
     const MAX_CANDIDATES = 1000;
     const RESULT_LIMIT = 50;
 
-    let baseSql = `SELECT path, title, updated_at FROM search_index`;
+    let baseSql = `SELECT path, title, body_text, tags_json, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (boundedTerms.length > 0) {
       const clauses = boundedTerms.map(
-        () => `(body_text LIKE ? OR title LIKE ?)`,
+        () => `(body_text LIKE ? OR title LIKE ? OR tags_json LIKE ?)`,
       );
       baseSql += ` WHERE ${clauses.join(" AND ")}`;
       for (const term of boundedTerms) {
         const like = "%" + term + "%";
-        params.push(like, like);
+        params.push(like, like, like);
       }
     }
     baseSql += ` ORDER BY updated_at DESC`;
@@ -2070,7 +2080,14 @@ export async function searchIndex(
     let offset = 0;
     let candidatesScanned = 0;
     let budgetExhausted = false;
-    const visible: Array<{ path: string; title: string }> = [];
+    const visible: Array<{
+      path: string;
+      title: string;
+      body_text: string;
+      tags_json: string;
+      updated_at: string;
+      score: number;
+    }> = [];
 
     while (
       visible.length < RESULT_LIMIT &&
@@ -2081,6 +2098,8 @@ export async function searchIndex(
         .all<{
           path: string;
           title: string;
+          body_text: string;
+          tags_json: string;
           updated_at: string;
         }>();
       if (!pageResult.success) throw new Error("SEARCH_FAILED");
@@ -2091,11 +2110,58 @@ export async function searchIndex(
       for (const row of pageRows) {
         if (visible.length >= RESULT_LIMIT) break;
         if (canAccess(agent, row.path, "read", rules)) {
-          visible.push({ path: row.path, title: row.title });
+          visible.push({
+            path: row.path,
+            title: row.title,
+            body_text: row.body_text ?? "",
+            tags_json: row.tags_json ?? "[]",
+            updated_at: row.updated_at,
+            score: 0,
+          });
         }
       }
       if (pageRows.length < PAGE_SIZE) break;
     }
+
+    // Lexical relevance scoring (deterministic). Authorization already
+    // happened during candidate collection, so protected paths never reach here.
+    const phrase = boundedTerms.join(" ").toLowerCase();
+    const isPhrase = boundedTerms.length >= 2;
+    for (const c of visible) {
+      let score = 0;
+      const titleLower = c.title.toLowerCase();
+      const pathLower = c.path.toLowerCase();
+      const bodyLower = c.body_text.toLowerCase();
+      let tags: string[] = [];
+      try {
+        tags = JSON.parse(c.tags_json);
+      } catch {
+        tags = [];
+      }
+      const tagsLower = tags.map((t) => String(t).toLowerCase());
+      for (const term of boundedTerms) {
+        const t = term.toLowerCase();
+        if (titleLower.includes(t)) score += RANK_WEIGHTS.title;
+        if (pathLower.includes(t)) score += RANK_WEIGHTS.path;
+        if (bodyLower.includes(t)) score += RANK_WEIGHTS.body;
+        if (tagsLower.some((tag) => tag.includes(t))) score += RANK_WEIGHTS.tag;
+      }
+      if (
+        isPhrase &&
+        (titleLower.includes(phrase) || bodyLower.includes(phrase))
+      ) {
+        score += RANK_WEIGHTS.phrase;
+      }
+      c.score = score;
+    }
+    // Sort by score desc, then recency (updated_at) desc, then path asc for
+    // deterministic ordering of otherwise identical candidates.
+    visible.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.updated_at !== b.updated_at)
+        return a.updated_at < b.updated_at ? 1 : -1;
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    });
 
     budgetExhausted =
       candidatesScanned >= MAX_CANDIDATES && visible.length < RESULT_LIMIT;
@@ -2120,7 +2186,7 @@ export async function searchIndex(
             query: q,
             index_stale: indexStale,
             count: visible.length,
-            results: visible,
+            results: visible.map(({ path, title }) => ({ path, title })),
             candidates_scanned: candidatesScanned,
             budget_exhausted: budgetExhausted,
           }),

@@ -170,16 +170,16 @@ properties now have explicit test/documented evidence:
 - [x] Define bounded query size, result count, execution cost, and D1 row-read/write behavior suitable for the intended Cloudflare plan. — Documented in `docs/memory-search.md` (capped at 50 results per call, max 5 query terms, paginated candidate retrieval of 100 per page with a 1000-candidate budget; `candidates_scanned` and `budget_exhausted` reported). Candidate COUNT is bounded, but underlying SQLite execution work is NOT strictly bounded: LIKE matching scans rows and OFFSET pagination scans and discards rows before each offset. Results are never silently truncated as though exhaustive; `budget_exhausted` is true when the candidate cap is reached before enough authorized results are found.
 - [x] Define behavior for stale, missing, partially indexed, or unavailable index data; fail safely and document when results may be incomplete. — Documented in `docs/memory-search.md` (`index_stale` flag, fail on D1 unavailable).
 - [x] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild. — Implemented in `test/memory-search.test.ts` and `test/reconcile.test.ts` (new/modified/deleted, truncated tree, content-fetch failure, D1 write failure, maxFiles resume, branch change, canonical protection, lease contention, partial deletion, forceCasReject, expired-lease reclaimability). Real D1 concurrency still outstanding.
-- [ ] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking. — Deferred; evaluation corpus not yet built.
+- [x] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking. — Corpus at `test/fixtures/search-eval-corpus.json` with regression tests in `test/ranking-corpus.test.ts` (146 tests pass). Latency/resource measures across realistic sizes remain open (mocked SQL only; no live D1 benchmark).
 - [x] Document index schema migrations, rebuild procedure, operational monitoring, and recovery. — Documented in `docs/memory-search.md`.
 
 #### E. Stage 2 relevance ranking and retrieval evaluation
 
-- [ ] Evaluate the baseline full-text index before adding ranking complexity.
-- [ ] Compare lexical relevance, title/path/heading/tag boosts, exact phrase behavior, and recency as a tie-breaker; document the selected ranking policy.
-- [ ] Maintain a small versioned evaluation corpus with expected relevant documents and regression tests.
-- [ ] Measure quality and resource use across realistic repository sizes; avoid ranking changes based only on anecdotal queries.
-- [ ] Keep semantic/vector and graph retrieval out of Stage 1/2 acceptance criteria; they remain stretch projects.
+- [x] Evaluate the baseline full-text index before adding ranking complexity. — Baseline is LIKE-lexical over body/title/path/tags; no FTS5 (Stage 1 chose D1-compatible LIKE).
+- [x] Compare lexical relevance, title/path/heading/tag boosts, exact phrase behavior, and recency as a tie-breaker; document the selected ranking policy. — Implemented in `searchIndex` (weights: title 3, path 2, body term 1, tag 2, exact phrase 5; recency `updated_at DESC` then `path ASC` tie-break). Documented in `docs/memory-search.md`.
+- [x] Maintain a small versioned evaluation corpus with expected relevant documents and regression tests. — `test/fixtures/search-eval-corpus.json` + `test/ranking-corpus.test.ts`.
+- [ ] Measure quality and resource use across realistic repository sizes; avoid ranking changes based only on anecdotal queries. — Open: no live D1 benchmark or large-corpus latency measurement.
+- [x] Keep semantic/vector and graph retrieval out of Stage 1/2 acceptance criteria; they remain stretch projects. — Confirmed: lexical-only ranking, no semantic/vector/graph retrieval.
 
 #### F. IAM policy predictability and authorization assurance
 

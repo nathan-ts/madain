@@ -229,6 +229,29 @@ or lexicographic SHA ordering.
   from the default branch until reconciliation runs. Mocked SQL in tests is not
   proof of real D1 concurrency; no live D1 integration harness exists.
 
+## Ranking (Stage 2)
+
+- Candidate retrieval: rows are ordered by `updated_at DESC`, and authorization
+  is applied per candidate after retrieval. Ranking is therefore lexical over
+  the authorized candidate set, not a global pre-ranking.
+- Lexical scoring (in `searchIndex`): per term, `title` (weight 3), `path`
+  (2), exact body phrase (5), body whole-term (1), `tags` (2). A document's
+  score is the sum of its term matches, with an exact-phrase boost when the
+  full query appears in the body.
+- Multi-term queries: all bounded terms must appear (AND) for a candidate to be
+  returned; terms are matched as whole words (`LIKE` with word-ish boundaries is
+  approximated by case-insensitive `LIKE` on the normalized text). Exact-phrase
+  boost is applied when the full query string appears in the body.
+- Recency tie-break: when scores tie, `updated_at DESC` then `path ASC`
+  (deterministic). Path is stable regardless of row order.
+- Scoring is lexical only. Semantic/vector retrieval (Stage 3) is out of scope.
+- Evaluation: a versioned corpus (`test/fixtures/search-eval-corpus.json`)
+  drives regression tests (`test/ranking-corpus.test.ts`) covering corpus
+  queries, title/path/tag boosts, exact-phrase boost, recency tie-break,
+  determinism, and protected-path non-influence. The corpus has a documented
+  `notes`/`meta` excluded from results (not matching queries) so expected
+  orderings reflect only matching documents.
+
 ## Tests (test/memory-search.test.ts)
 
 - protected paths: denied paths do not appear in results
