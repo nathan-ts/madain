@@ -291,7 +291,7 @@ describe("proposeMemoryUpdate idempotency and recovery", () => {
     expect(body.state).toBe("dispatched");
   });
 
-  it("does not create a duplicate PR when a pending record already has a PR", async () => {
+  it("recovers a pending record with persisted PR metadata by re-finalizing without a duplicate PR", async () => {
     const callsBefore = mockGithubRequest.mock.calls.length;
     const db = makeDb({
       claimChanges: 0,
@@ -307,10 +307,73 @@ describe("proposeMemoryUpdate idempotency and recovery", () => {
     const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
     expect(result.isError).not.toBe(true);
     const body = JSON.parse((result.content![0] as any).text);
-    expect(body.idempotent).toBe(true);
     expect(body.proposal_id).toBe("old-prop-2");
-    // No new GitHub write calls for a record that already has a PR.
-    expect(mockGithubRequest.mock.calls.length).toBe(callsBefore);
+    expect(body.pr_number).toBe(7);
+    expect(body.state).toBe("dispatched");
+    // No duplicate PR created: no new POST /pulls.
+    const newCalls = mockGithubRequest.mock.calls.slice(callsBefore);
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+    // Re-finalization re-attempted the (idempotent) merge and re-persisted
+    // dispatched state with the recovered PR number.
+    expect(
+      newCalls.some(
+        (c: any) => c[1].endsWith("/pulls/7/merge") && c[2]?.method === "PUT",
+      ),
+    ).toBe(true);
+  });
+
+  it("recovers a PR created before metadata persistence instead of creating a duplicate", async () => {
+    const callsBefore = mockGithubRequest.mock.calls.length;
+    const proposalId = "old-prop-3";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // GitHub has the PR (created before the crash) but D1 has no pr_number.
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 9,
+                html_url: `https://github.com/${repo}/pull/9`,
+                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+              },
+            ],
+            200,
+          );
+        if (path === `/repos/${repo}/pulls/9/merge` && options.method === "PUT")
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.proposal_id).toBe(proposalId);
+    expect(body.pr_number).toBe(9);
+    expect(body.state).toBe("dispatched");
+    // No duplicate PR created.
+    const newCalls = mockGithubRequest.mock.calls.slice(callsBefore);
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+    // The recovery looked the PR up by proposal_id.
+    expect(
+      newCalls.some((c: any) => c[1].startsWith(`/repos/${repo}/pulls?state=`)),
+    ).toBe(true);
   });
 
   it("blocks content with likely secrets before any GitHub write call", async () => {
