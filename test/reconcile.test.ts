@@ -48,7 +48,7 @@ const baseEnv = {
 } as any;
 
 // Mock D1 database for reconciliation. Verifies SQL-level behavior (affected
-// rows, generation CAS fencing, cursor persistence) but is NOT a real
+// rows, lease fencing, generation CAS, cursor persistence) but is NOT a real
 // SQLite/D1 database and proves no real concurrency semantics.
 class ReconcileMockDb {
   index = new Map<string, string>();
@@ -58,6 +58,8 @@ class ReconcileMockDb {
     tree_sha: null as string | null,
     cursor_path: null as string | null,
     generation: 0,
+    lease_holder: null as string | null,
+    lease_expires_at: null as string | null,
   };
   syncedAt: string | null = null;
   calls: string[] = [];
@@ -66,6 +68,8 @@ class ReconcileMockDb {
     deleteSearchIndex?: boolean;
     reconciliationUpsert?: boolean;
   } = {};
+  // Rejects the final promotion CAS (changes = 0) to simulate losing the
+  // ownership/checkpoint race mid-run.
   forceCasReject = false;
 
   prepare(sql: string) {
@@ -103,7 +107,16 @@ class ReconcileMockDb {
       if (this.throwOn.deleteSearchIndex) {
         throw new Error("D1_DELETE_FAILED");
       }
-      const paths = params as string[];
+      const paths = params.slice(0, params.length - 2) as string[];
+      const [holder, expiresAt] = params.slice(-2) as [string, string];
+      // Only delete if this run still holds an unexpired lease.
+      if (
+        this.recon.lease_holder !== holder ||
+        this.recon.lease_expires_at === null ||
+        this.recon.lease_expires_at <= expiresAt
+      ) {
+        return { success: true, meta: { changes: 0 } };
+      }
       let n = 0;
       for (const p of paths) if (this.index.delete(p)) n++;
       return { success: true, meta: { changes: n } };
@@ -112,14 +125,60 @@ class ReconcileMockDb {
       if (this.throwOn.reconciliationUpsert) {
         throw new Error("D1_CHECKPOINT_FAILED");
       }
+      // Promotion: clears the lease, gated on generation + lease holder.
+      if (sql.includes("lease_holder = NULL")) {
+        if (this.forceCasReject) {
+          return { success: true, meta: { changes: 0 } };
+        }
+        const nextGeneration = params[2] as number;
+        const expectedGeneration = params[params.length - 2] as number;
+        const expectedHolder = params[params.length - 1] as string;
+        if (
+          this.recon.generation !== expectedGeneration ||
+          this.recon.lease_holder !== expectedHolder
+        ) {
+          return { success: true, meta: { changes: 0 } };
+        }
+        this.reconExists = true;
+        this.recon = {
+          ...this.recon,
+          tree_sha: params[1] as string,
+          cursor_path: null,
+          generation: nextGeneration,
+          lease_holder: null,
+          lease_expires_at: null,
+        };
+        return { success: true, meta: { changes: 1 } };
+      }
+      // Claim: claim the lease only when no active lease exists.
+      if (sql.includes("lease_holder = excluded.lease_holder")) {
+        const [holder, expiresAt, , now] = params as [
+          string,
+          string,
+          string,
+          string,
+        ];
+        const leaseClaimable =
+          this.recon.lease_expires_at === null ||
+          this.recon.lease_expires_at < now;
+        if (!leaseClaimable) {
+          return { success: true, meta: { changes: 0 } };
+        }
+        if (!this.reconExists) {
+          this.reconExists = true;
+        }
+        this.recon = {
+          ...this.recon,
+          generation: this.reconExists ? this.recon.generation : 0,
+          lease_holder: holder,
+          lease_expires_at: expiresAt,
+        };
+        return { success: true, meta: { changes: 1 } };
+      }
+      // Persist cursor: gated on current generation.
       if (this.forceCasReject && typeof params[2] === "number") {
-        // Only reject the final promotion (params[2] is the new generation
-        // number); intermediate cursor persists pass params[2] as a path
-        // string, so they are not rejected.
         return { success: true, meta: { changes: 0 } };
       }
-      // Generation compare-and-swap fence: expected generation is the last
-      // bound param; the new generation (when numeric) is at params[2].
       const expectedGeneration = params[params.length - 1] as number;
       if (this.recon.generation !== expectedGeneration) {
         return { success: true, meta: { changes: 0 } };
@@ -128,14 +187,49 @@ class ReconcileMockDb {
         this.reconExists = true;
       }
       this.recon = {
+        ...this.recon,
         tree_sha: params[1] as string,
-        cursor_path: params[3] as string | null,
+        cursor_path: params[2] as string | null,
         generation:
-          typeof params[2] === "number"
-            ? (params[2] as number)
+          typeof params[3] === "number"
+            ? (params[3] as number)
             : this.recon.generation,
       };
       return { success: true, meta: { changes: 1 } };
+    }
+    // Renew: extend lease expiry for the current holder.
+    if (
+      sql.includes("UPDATE reconciliation_state") &&
+      sql.includes("lease_expires_at = ?")
+    ) {
+      const [newExpires, , holder, now] = params as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      if (
+        this.recon.lease_holder === holder &&
+        (this.recon.lease_expires_at === null ||
+          this.recon.lease_expires_at > now)
+      ) {
+        this.recon.lease_expires_at = newExpires;
+        return { success: true, meta: { changes: 1 } };
+      }
+      return { success: true, meta: { changes: 0 } };
+    }
+    // Release: clear lease if held by this holder.
+    if (
+      sql.includes("UPDATE reconciliation_state") &&
+      sql.includes("lease_holder = NULL")
+    ) {
+      const [now, holder] = params as [string, string];
+      if (this.recon.lease_holder === holder) {
+        this.recon.lease_holder = null;
+        this.recon.lease_expires_at = null;
+        return { success: true, meta: { changes: 1 } };
+      }
+      return { success: true, meta: { changes: 0 } };
     }
     return { success: true, meta: { changes: 0 } };
   }
@@ -143,6 +237,15 @@ class ReconcileMockDb {
   private first(sql: string, params: unknown[]) {
     if (sql.includes("reconciliation_state")) {
       if (!this.reconExists) return null;
+      if (sql.includes("SELECT generation FROM reconciliation_state")) {
+        return { generation: this.recon.generation };
+      }
+      if (sql.includes("SELECT lease_holder, lease_expires_at")) {
+        return {
+          lease_holder: this.recon.lease_holder,
+          lease_expires_at: this.recon.lease_expires_at,
+        };
+      }
       return {
         tree_sha: this.recon.tree_sha,
         cursor_path: this.recon.cursor_path,
@@ -363,46 +466,82 @@ describe("reconcileIndex", () => {
     expect(db.index.get("c/existing.md")).toBe("sha-unc");
   });
 
-  it("checkpoint fencing: stale generation CAS reject yields LOCK_LOST; older run cannot overwrite newer checkpoint", async () => {
+  it("lease held by another run blocks reconciliation: no delete, no sync advance", async () => {
     mockGitHub();
     const db = new ReconcileMockDb();
-    // Simulate a newer run that already completed: it owns generation 1 and
-    // advanced sync metadata to a future timestamp.
+    // Simulate a newer run that holds an active lease and already advanced
+    // sync metadata to a future timestamp.
     db.reconExists = true;
-    db.recon = { tree_sha: "tree-root", cursor_path: null, generation: 1 };
+    db.recon = {
+      tree_sha: "tree-root",
+      cursor_path: null,
+      generation: 1,
+      lease_holder: "other-holder",
+      lease_expires_at: "2099-01-01T00:00:00.000Z",
+    };
     db.syncedAt = "2099-01-01T00:00:00.000Z";
-    // Force the final promotion CAS to report changes=0, simulating an older
-    // run that lost the ownership race to the newer run.
+    db.index.set("d/gone.md", "sha-del"); // should NOT be deleted
+    const r = await reconcileIndex(env(db));
+    expect(r.complete).toBe(false);
+    expect(r.error).toBe("LEASE_HELD");
+    // The blocked run must not delete, promote, or advance sync metadata.
+    expect(db.index.has("d/gone.md")).toBe(true);
+    expect(db.recon.generation).toBe(1);
+    expect(db.recon.tree_sha).toBe("tree-root");
+    expect(db.syncedAt).toBe("2099-01-01T00:00:00.000Z");
+  });
+
+  it("forceCasReject: promotion rejected yields LOCK_LOST, no completion or sync advance", async () => {
+    mockGitHub();
+    const db = new ReconcileMockDb();
+    db.reconExists = true;
+    db.recon = {
+      tree_sha: "tree-root",
+      cursor_path: null,
+      generation: 1,
+      lease_holder: null,
+      lease_expires_at: null,
+    };
+    db.syncedAt = "2099-01-01T00:00:00.000Z";
     db.forceCasReject = true;
     const r = await reconcileIndex(env(db));
     expect(r.complete).toBe(false);
     expect(r.error).toBe("LOCK_LOST");
-    // The losing run must not promote or overwrite the newer checkpoint.
-    expect(db.reconExists).toBe(true);
     expect(db.recon.generation).toBe(1);
-    expect(db.recon.tree_sha).toBe("tree-root");
-    // The losing run must not advance sync metadata past the newer run's value.
     expect(db.syncedAt).toBe("2099-01-01T00:00:00.000Z");
+  });
+
+  it("expired lease is reclaimable: a crashed holder does not block forever", async () => {
+    mockGitHub();
+    const db = new ReconcileMockDb();
+    // A crashed older run left a lease whose expiry is in the past.
+    db.reconExists = true;
+    db.recon = {
+      tree_sha: "tree-root",
+      cursor_path: null,
+      generation: 1,
+      lease_holder: "crashed-holder",
+      lease_expires_at: "2000-01-01T00:00:00.000Z",
+    };
+    db.index.set("d/gone.md", "sha-del");
+    const r = await reconcileIndex(env(db));
+    expect(r.complete).toBe(true);
+    expect(db.index.has("d/gone.md")).toBe(false);
+  });
+
+  it("reconciliation never mutates canonical_revisions", async () => {
+    mockGitHub();
+    const db = new ReconcileMockDb();
+    db.canonical.set("b/modified.md", "newer-proposal-sha");
+    const canonicalBefore = new Map(db.canonical);
+    await reconcileIndex(env(db));
+    expect(db.canonical).toEqual(canonicalBefore);
   });
 
   it("normal promotion advances generation and sync metadata", async () => {
     mockGitHub();
     const db = new ReconcileMockDb();
     const r = await reconcileIndex(env(db));
-    console.log(
-      "DEBUG complete=",
-      r.complete,
-      "error=",
-      r.error,
-      "failed=",
-      r.failed,
-      "added=",
-      r.added,
-      "syncedAt=",
-      db.syncedAt,
-      "recon=",
-      JSON.stringify(db.recon),
-    );
     expect(r.complete).toBe(true);
     expect(db.reconExists).toBe(true);
     expect(db.recon.generation).toBe(1);
