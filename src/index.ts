@@ -813,6 +813,19 @@ export function extractTitle(content: string): string {
   return match ? match[1].trim() : "";
 }
 
+// Extract sub-heading text (H2-H6) so it can be weighted independently of
+// the title (first H1) and body terms. H1 is intentionally excluded because
+// it is already captured as the title. Headings are stored separately in
+// search_index.headings; they are also folded into body_text for retrieval.
+export function extractHeadings(content: string): string {
+  const matches = content.match(/^#{2,6}\s+(.+)$/gm);
+  if (!matches) return "";
+  return matches
+    .map((m) => m.replace(/^#{2,6}\s+/, "").trim())
+    .filter(Boolean)
+    .join(" ");
+}
+
 // Derive searchable terms from title + body: strip Markdown syntax, lowercase,
 // deduplicate. Stored in search_index.body_text for LIKE matching.
 export function buildSearchTerms(title: string, content: string): string {
@@ -998,19 +1011,21 @@ export async function indexDocument(
   }
 
   const title = extractTitle(content) || path.split("/").pop() || path;
+  const headings = extractHeadings(content);
   const bodyText = buildSearchTerms(title, content);
   const syncTime = syncedAt ?? new Date().toISOString();
   const now = new Date().toISOString();
 
   const indexSql = lockHolder
-    ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-       SELECT ?, ?, ?, [], ?, ?, ?
+    ? `INSERT INTO search_index (path, title, headings, body_text, tags_json, revision, updated_at, synced_at)
+       SELECT ?, ?, ?, ?, [], ?, ?, ?
        WHERE EXISTS (
          SELECT 1 FROM write_locks
          WHERE path = ? AND holder = ? AND expires_at > ?
        )
        ON CONFLICT(path) DO UPDATE SET
          title = excluded.title,
+         headings = excluded.headings,
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
@@ -1021,10 +1036,11 @@ export async function indexDocument(
            AND wl2.holder = ?
            AND wl2.expires_at > ?
        )`
-    : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-       VALUES (?, ?, ?, [], ?, ?, ?)
+    : `INSERT INTO search_index (path, title, headings, body_text, tags_json, revision, updated_at, synced_at)
+       VALUES (?, ?, ?, ?, [], ?, ?, ?)
        ON CONFLICT(path) DO UPDATE SET
          title = excluded.title,
+         headings = excluded.headings,
          body_text = excluded.body_text,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
@@ -1038,6 +1054,7 @@ export async function indexDocument(
           ? [
               path,
               title,
+              headings,
               bodyText,
               revision,
               updatedAt,
@@ -1048,7 +1065,7 @@ export async function indexDocument(
               lockHolder,
               now,
             ]
-          : [path, title, bodyText, revision, updatedAt, syncTime]),
+          : [path, title, headings, bodyText, revision, updatedAt, syncTime]),
       )
       .run();
   } catch (error) {
@@ -2019,6 +2036,17 @@ export async function handleReconcileIndex(
   }
 }
 
+// Centralized, tunable lexical ranking weights for memory_search. Keep these
+// easy to tune; do not add public config/API surface without a clear need.
+export const RANK_WEIGHTS = {
+  title: 3,
+  heading: 2,
+  path: 2,
+  body: 1,
+  tag: 2,
+  phrase: 5,
+};
+
 export async function searchIndex(
   env: Env,
   agent: Agent,
@@ -2042,63 +2070,143 @@ export async function searchIndex(
 
     // Path authorization cannot be fully expressed in SQL (prefix matching,
     // deny lists, wildcard agents), so candidates are retrieved from the
-    // index and filtered in code. Retrieval is paginated with a hard
-    // candidate budget. NOTE: the candidate count is bounded, but the
-    // underlying SQLite execution work is not strictly bounded: LIKE
-    // matching scans rows and OFFSET pagination requires scanning and
-    // discarding rows before each offset. results are never silently
-    // truncated as though exhaustive; budget_exhausted reports when the
-    // candidate cap was reached before enough authorized results were found.
+    // index and filtered in code. Retrieval is paginated and scans the full
+    // bounded candidate pool up to MAX_CANDIDATES (the 1000-candidate ceiling)
+    // before ranking, so ranking is not limited to the first RESULT_LIMIT
+    // authorized rows in retrieval order. NOTE: the candidate count is
+    // bounded, but the underlying SQLite execution work is not strictly
+    // bounded: LIKE matching scans rows and OFFSET pagination requires
+    // scanning and discarding rows before each offset. Results are never
+    // silently truncated as though exhaustive; budget_exhausted reports when
+    // the scan ceiling was reached before the index was exhausted (the ranked
+    // pool may then be incomplete relative to the full corpus).
     const PAGE_SIZE = 100;
     const MAX_CANDIDATES = 1000;
     const RESULT_LIMIT = 50;
 
-    let baseSql = `SELECT path, title, updated_at FROM search_index`;
+    let baseSql = `SELECT path, title, headings, body_text, tags_json, updated_at FROM search_index`;
     const params: unknown[] = [];
     if (boundedTerms.length > 0) {
       const clauses = boundedTerms.map(
-        () => `(body_text LIKE ? OR title LIKE ?)`,
+        () =>
+          `(path LIKE ? OR title LIKE ? OR headings LIKE ? OR body_text LIKE ? OR tags_json LIKE ?)`,
       );
       baseSql += ` WHERE ${clauses.join(" AND ")}`;
       for (const term of boundedTerms) {
         const like = "%" + term + "%";
-        params.push(like, like);
+        params.push(like, like, like, like, like);
       }
     }
     baseSql += ` ORDER BY updated_at DESC`;
 
     let offset = 0;
     let candidatesScanned = 0;
+    let reachedEnd = false;
+    const pool: Array<{
+      path: string;
+      title: string;
+      headings: string;
+      body_text: string;
+      tags_json: string;
+      updated_at: string;
+      score: number;
+    }> = [];
     let budgetExhausted = false;
-    const visible: Array<{ path: string; title: string }> = [];
 
-    while (
-      visible.length < RESULT_LIMIT &&
-      candidatesScanned < MAX_CANDIDATES
-    ) {
+    // Collect the full bounded candidate pool: every authorized candidate seen
+    // while scanning up to MAX_CANDIDATES rows (in PAGE_SIZE pages), stopping
+    // only when the index is exhausted. Ranking operates over this entire pool
+    // rather than the first RESULT_LIMIT authorized rows in retrieval order, so
+    // a highly relevant document that is older than the newest RESULT_LIMIT
+    // matches is still considered. Authorization is still applied per candidate
+    // as rows are collected; protected paths never enter the pool.
+    while (candidatesScanned < MAX_CANDIDATES) {
       const pageResult = await env.DB.prepare(`${baseSql} LIMIT ? OFFSET ?`)
         .bind(...params, PAGE_SIZE, offset)
         .all<{
           path: string;
           title: string;
+          headings: string;
+          body_text: string;
+          tags_json: string;
           updated_at: string;
         }>();
       if (!pageResult.success) throw new Error("SEARCH_FAILED");
       const pageRows = pageResult.results;
-      if (pageRows.length === 0) break;
+      if (pageRows.length === 0) {
+        reachedEnd = true;
+        break;
+      }
       candidatesScanned += pageRows.length;
       offset += PAGE_SIZE;
       for (const row of pageRows) {
-        if (visible.length >= RESULT_LIMIT) break;
         if (canAccess(agent, row.path, "read", rules)) {
-          visible.push({ path: row.path, title: row.title });
+          pool.push({
+            path: row.path,
+            title: row.title,
+            headings: row.headings ?? "",
+            body_text: row.body_text ?? "",
+            tags_json: row.tags_json ?? "[]",
+            updated_at: row.updated_at,
+            score: 0,
+          });
         }
       }
-      if (pageRows.length < PAGE_SIZE) break;
+      if (pageRows.length < PAGE_SIZE) {
+        reachedEnd = true;
+        break;
+      }
     }
+    // budget_exhausted means the 1000-row scan ceiling was hit before the
+    // index was exhausted, so the ranked pool (and thus results) may be
+    // incomplete relative to the full corpus. It is not an error.
+    budgetExhausted = !reachedEnd && candidatesScanned >= MAX_CANDIDATES;
 
-    budgetExhausted =
-      candidatesScanned >= MAX_CANDIDATES && visible.length < RESULT_LIMIT;
+    // Lexical relevance scoring (deterministic) over the full bounded pool.
+    // Authorization already happened during collection, so protected paths
+    // never reach here.
+    const phrase = boundedTerms.join(" ").toLowerCase();
+    const isPhrase = boundedTerms.length >= 2;
+    for (const c of pool) {
+      let score = 0;
+      const titleLower = c.title.toLowerCase();
+      const pathLower = c.path.toLowerCase();
+      const headingsLower = (c.headings ?? "").toLowerCase();
+      const bodyLower = c.body_text.toLowerCase();
+      let tags: string[] = [];
+      try {
+        tags = JSON.parse(c.tags_json);
+      } catch {
+        tags = [];
+      }
+      const tagsLower = tags.map((t) => String(t).toLowerCase());
+      for (const term of boundedTerms) {
+        const t = term.toLowerCase();
+        if (titleLower.includes(t)) score += RANK_WEIGHTS.title;
+        if (headingsLower.includes(t)) score += RANK_WEIGHTS.heading;
+        if (pathLower.includes(t)) score += RANK_WEIGHTS.path;
+        if (bodyLower.includes(t)) score += RANK_WEIGHTS.body;
+        if (tagsLower.some((tag) => tag.includes(t))) score += RANK_WEIGHTS.tag;
+      }
+      if (
+        isPhrase &&
+        (titleLower.includes(phrase) || bodyLower.includes(phrase))
+      ) {
+        score += RANK_WEIGHTS.phrase;
+      }
+      c.score = score;
+    }
+    // Sort the full pool by score desc, then recency (updated_at) desc, then
+    // path asc for deterministic ordering of otherwise identical candidates.
+    pool.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.updated_at !== b.updated_at)
+        return a.updated_at < b.updated_at ? 1 : -1;
+      return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    });
+
+    // Return the top RESULT_LIMIT of the fully ranked pool.
+    const results = pool.slice(0, RESULT_LIMIT);
 
     // Index staleness is measured against the last successful sync
     // timestamp, not against the age of the newest indexed document.
@@ -2119,8 +2227,8 @@ export async function searchIndex(
           text: JSON.stringify({
             query: q,
             index_stale: indexStale,
-            count: visible.length,
-            results: visible,
+            count: results.length,
+            results: results.map(({ path, title }) => ({ path, title })),
             candidates_scanned: candidatesScanned,
             budget_exhausted: budgetExhausted,
           }),

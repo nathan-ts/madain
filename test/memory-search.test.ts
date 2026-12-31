@@ -202,8 +202,23 @@ function makeUpsertMockDb(
                   return { success: true, meta: { changes: 0 } };
                 }
                 if (sql.includes("INSERT INTO search_index")) {
-                  const [path, title, bodyText, revision, updatedAt, syncedAt] =
-                    params as [string, string, string, string, string, string];
+                  const [
+                    path,
+                    title,
+                    _headings,
+                    bodyText,
+                    revision,
+                    updatedAt,
+                    syncedAt,
+                  ] = params as [
+                    string,
+                    string,
+                    string,
+                    string,
+                    string,
+                    string,
+                    string,
+                  ];
                   if (row === null || syncedAt > row.synced_at) {
                     row = {
                       path,
@@ -470,9 +485,39 @@ describe("searchIndex bounded candidate retrieval", () => {
     expect(parsed.budget_exhausted).toBe(true);
   });
 
-  it("stops scanning once 50 authorized results are found", async () => {
-    // 50 accessible matches followed by 2000 inaccessible matches. The scan
-    // should stop after finding 50 results, not scan all 2050 candidates.
+  it("protected candidates do not appear in results or counts but can consume the scan ceiling", async () => {
+    // 1000 protected (agent-a/private) rows sit ahead of an accessible row.
+    // They are filtered out by authorization, so they never appear in results
+    // or counts, but they are raw scanned rows and can exhaust the 1000-row
+    // ceiling (candidates_scanned=1000, budget_exhausted=true) before the
+    // accessible row is reached. This documents the protected-candidate
+    // trade-off: raw-row accounting keeps the resource ceiling honest but
+    // lets protected rows influence candidates_scanned and budget_exhausted.
+    const protectedRows = Array.from({ length: 1000 }, (_, i) => ({
+      path: `agent-a/secrets/protected-${i}.md`,
+      title: `Protected ${i}`,
+      updated_at: "2026-12-29T00:00:00Z",
+    }));
+    const protectedThenAccessible = [...protectedRows, accessible];
+    const result = await searchIndex(
+      mockDb(protectedThenAccessible),
+      agent,
+      "notes",
+    );
+    const parsed = JSON.parse((result.content![0] as any).text);
+    expect(
+      parsed.results.some((r: any) => r.path.startsWith("agent-a/secrets/")),
+    ).toBe(false);
+    expect(parsed.count).toBe(0);
+    expect(parsed.candidates_scanned).toBe(1000);
+    expect(parsed.budget_exhausted).toBe(true);
+  });
+  it("collects the full bounded pool up to the ceiling instead of stopping at 50", async () => {
+    // 50 accessible matches followed by 2000 inaccessible matches. The pool is
+    // no longer truncated at 50 authorized rows: scanning continues to the
+    // 1000-candidate ceiling, so candidates_scanned reflects the full bounded
+    // pool scan and budget_exhausted is reported when the ceiling is hit
+    // before the index is exhausted.
     const accessible50 = Array.from({ length: 50 }, (_, i) => ({
       path: `agent-a/visible-${i}.md`,
       title: `Visible ${i}`,
@@ -487,10 +532,10 @@ describe("searchIndex bounded candidate retrieval", () => {
     const result = await searchIndex(mockDb(indexed50), agent, "notes");
     const parsed = JSON.parse((result.content![0] as any).text);
     expect(parsed.count).toBe(50);
-    // A full page of 100 candidates is fetched; 50 accessible results are
-    // found within it. The scan stops after this page.
-    expect(parsed.candidates_scanned).toBe(100);
-    expect(parsed.budget_exhausted).toBe(false);
+    // The full bounded pool (1000-row ceiling) was scanned, not truncated at
+    // 50 authorized results; the ceiling was reached before the index ended.
+    expect(parsed.candidates_scanned).toBe(1000);
+    expect(parsed.budget_exhausted).toBe(true);
   });
 
   it("unauthorized results never appear in output", async () => {
@@ -669,18 +714,18 @@ describe("indexDocument revision-awareness", () => {
       "2026-01-01T00:00:00Z", // old source timestamp
     );
 
-    // Find the bind call for the search_index INSERT (6 params including synced_at).
-    const indexBind = paramsList.find((p) => p.length === 6);
+    // Find the bind call for the search_index INSERT (7 params including synced_at).
+    const indexBind = paramsList.find((p) => p.length === 7);
     expect(indexBind).toBeDefined();
-    const syncedAt = indexBind![5] as string;
+    const syncedAt = indexBind![6] as string;
     // synced_at must be a recent operation timestamp, not the document's
     // 2026-01-01 updated_at.
     expect(new Date(syncedAt).getTime()).toBeGreaterThan(
       new Date("2026-12-29T00:00:00Z").getTime() - 60_000,
     );
     expect(new Date(syncedAt).getTime()).toBeLessThanOrEqual(Date.now());
-    // The source updated_at is still bound separately (5th param).
-    expect(indexBind![4]).toBe("2026-01-01T00:00:00Z");
+    // The source updated_at is still bound separately (6th param).
+    expect(indexBind![5]).toBe("2026-01-01T00:00:00Z");
   });
 
   it("global search_index_sync.synced_at advances only when a row is modified", async () => {
