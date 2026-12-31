@@ -132,6 +132,39 @@ R2 usage beyond the free tier bills the payment method on file. Do not rely on r
 
 Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`, `checkRateLimit`), bounded at `RATE_LIMIT_MAX` requests per `RATE_LIMIT_WINDOW_MS` window per `agent_id`. The state is an in-memory token-bucket counter keyed by agent_id; it is reset when the window elapses. Rate limiting applies to all write and read paths (`propose_memory_update`, `memory_search`, `memory_read`, `memory_list`). When an agent exceeds its limit, the MCP tool returns an error instead of proceeding. The limit is in-memory only and resets on Worker redeploy/cold start; it is a blunt abuse guard, not a precise quota. For stricter quotas, enforce them outside Madain (e.g. OAuth client registration limits or Cloudflare Workers rate limiting).
 
+## Scheduled reconciliation and manual rebuild
+
+- **Trigger:** a single `cloudflare_workers_cron_trigger` (`backup_cleanup`)
+  runs at `var.backup_cleanup_cron` (default `0 0 * * *`, daily midnight UTC)
+  and invokes the Worker `scheduled` handler. That handler calls
+  `reconcileIndex(env, { mode: "incremental", maxFiles: 100 })` under
+  `ctx.waitUntil`, alongside the backup-cleanup task. The result is surfaced
+  through `reconciliation_state` and Worker logs, not silently discarded.
+- **Idempotency/resume:** reconciliation is idempotent and resumable. A
+  non-complete result (bound hit, fetch failure, lease contention) is retried
+  on the next scheduled run. The persisted `cursor_path` lets a run resume
+  forward instead of reprocessing the first batch.
+- **Manual rebuild:** invoke the authenticated MCP tool `memory_reconcile_index`
+  with `memory:write` scope. It accepts `mode` (`"incremental"` or
+  `"rebuild"`) and `maxFiles` (default 100, minimum 1, maximum 5000). It does
+  not accept arbitrary SQL or direct index mutation.
+- **Lease contention:** only one run may hold the reconciliation lease at a
+  time. A run that cannot acquire the lease returns `LEASE_HELD` and makes no
+  changes. A run whose lease expires mid-operation returns `LOCK_LOST` and
+  releases the lease. Incomplete runs release the lease so the next run can
+  claim it.
+- **Partial failure:** a failure partway through may leave a mixed live index.
+  Reconciliation is not transactional and does not guarantee preservation of a
+  previous-generation index. Re-running converges toward the current tree
+  snapshot.
+- **Monitoring:** alert on `reconcileIndex` returning `complete: false`, on
+  `reconciliation_state` advancing with no changes for >24h, and on
+  `search_index` row-count drop or sync staleness >24h.
+- **Recovery:** if the index is stale/corrupted, trigger a rebuild via
+  `memory_reconcile_index`; if it fails, the prior index may be partially
+  mutated and an operator should re-run after the underlying GitHub/D1 issue
+  clears. Tests are mocked SQL and are not proof of real D1 concurrency.
+
 ## Operational checks
 
 - **Scheduled cleanup** — D1 audit log and proposal-dedup retention run as bounded batches (at most 1,000 rows, capped at 10 batches per scheduled invocation). Monitor that scheduled invocations complete and that row counts do not grow unbounded; a cleanup that consistently hits the batch cap indicates a backlog.

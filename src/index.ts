@@ -734,8 +734,11 @@ export async function proposeMemoryUpdate(
         if (canonChanges > 0) {
           // indexDocument runs under the same lock. It independently embeds
           // the lock-ownership check in its own SQL, providing defense-in-depth
-          // for any caller that bypasses the lock.
-          await indexDocument(
+          // for any caller that bypasses the lock. Indexing is best-effort: a
+          // failure does not fail the proposal, but it is audited so the
+          // divergence between GitHub canonical content and the index is
+          // visible and recoverable by reconciliation.
+          const indexOutcome = await indexDocument(
             env,
             canonical,
             content,
@@ -744,6 +747,16 @@ export async function proposeMemoryUpdate(
             now,
             lockHolder,
           );
+          if (indexOutcome.status === "failed") {
+            await audit(
+              env,
+              agent.agent_id,
+              "write",
+              canonical,
+              "error",
+              "INDEX_WRITE_FAILED",
+            );
+          }
         } else {
           await audit(
             env,
@@ -929,6 +942,29 @@ export async function releaseWriteLock(
 // search index may lag defaultBranch until a subsequent proposal rewrites it.
 // A stronger guarantee would require waiting for PR merge confirmation or
 // querying GitHub for the current defaultBranch file SHA at indexing time.
+export type IndexDocumentStatus = "indexed" | "skipped" | "failed";
+
+export interface IndexDocumentOutcome {
+  status: IndexDocumentStatus;
+  changes?: number;
+  reason?: "stale" | "canonical-ahead" | "lock-lost";
+  error?: string;
+}
+
+// Index one document into search_index with an explicit outcome.
+//
+// Outcomes:
+//   "indexed"   - the row was inserted or updated (changes > 0).
+//   "skipped"   - no write happened (stale idempotent event, canonical-ahead,
+//                 or lock lost to a successor). changes is 0.
+//   "failed"    - a database error occurred; the index was not modified.
+//
+// sync metadata (search_index_sync) is advanced best-effort only and never
+// changes the reported status. The caller decides how to treat skipped/failed
+// outcomes; this function never throws for database errors.
+//
+// Git SHAs are content-addressed and not chronologically ordered; they are
+// compared for equality only, never lexicographically.
 export async function indexDocument(
   env: Env,
   path: string,
@@ -937,65 +973,66 @@ export async function indexDocument(
   updatedAt: string,
   syncedAt?: string,
   lockHolder?: string,
-): Promise<void> {
-  try {
-    // Reject stale events: if the canonical revision for this path differs
-    // from the incoming revision, a newer write has occurred and this event
-    // is stale. Do not index.
-    if (revision) {
+  bypassCanonicalCheck?: boolean,
+  advanceSync = true,
+): Promise<IndexDocumentOutcome> {
+  // Stale-event / canonical-ahead rejection: when not bypassing, if the
+  // canonical revision for this path differs from the incoming revision, a
+  // newer write has occurred and this event is stale. Do not index.
+  if (revision && !bypassCanonicalCheck) {
+    try {
       const canonical = await env.DB.prepare(
         `SELECT revision FROM canonical_revisions WHERE path = ?`,
       )
         .bind(path)
         .first<{ revision: string }>();
       if (canonical && canonical.revision !== revision) {
-        return;
+        return { status: "skipped", reason: "canonical-ahead" };
       }
+    } catch (error) {
+      return {
+        status: "failed",
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
+  }
 
-    const title = extractTitle(content) || path.split("/").pop() || path;
-    const bodyText = buildSearchTerms(title, content);
-    // syncedAt records when this indexing operation ran. It is metadata only
-    // and is not used for revision ordering.
-    const syncTime = syncedAt ?? new Date().toISOString();
-    // now is used for the lock expiry check (expires_at > now). It is
-    // computed inside this function so that indexDocument is self-contained
-    // regardless of who calls it.
-    const now = new Date().toISOString();
+  const title = extractTitle(content) || path.split("/").pop() || path;
+  const bodyText = buildSearchTerms(title, content);
+  const syncTime = syncedAt ?? new Date().toISOString();
+  const now = new Date().toISOString();
 
-    // Build the search_index upsert with an embedded lock-ownership check
-    // when a lockHolder is provided. Without a holder, the upsert is
-    // unconditional (independent callers rely on the canonical_revisions
-    // revision check above).
-    const indexSql = lockHolder
-      ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-         SELECT ?, ?, ?, [], ?, ?, ?
-         WHERE EXISTS (
-           SELECT 1 FROM write_locks
-           WHERE path = ? AND holder = ? AND expires_at > ?
-         )
-         ON CONFLICT(path) DO UPDATE SET
-           title = excluded.title,
-           body_text = excluded.body_text,
-           revision = excluded.revision,
-           updated_at = excluded.updated_at,
-           synced_at = excluded.synced_at
-         WHERE EXISTS (
-           SELECT 1 FROM write_locks wl2
-           WHERE wl2.path = search_index.path
-             AND wl2.holder = ?
-             AND wl2.expires_at > ?
-         )`
-      : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
-         VALUES (?, ?, ?, [], ?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET
-           title = excluded.title,
-           body_text = excluded.body_text,
-           revision = excluded.revision,
-           updated_at = excluded.updated_at,
-           synced_at = excluded.synced_at`;
+  const indexSql = lockHolder
+    ? `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+       SELECT ?, ?, ?, [], ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM write_locks
+         WHERE path = ? AND holder = ? AND expires_at > ?
+       )
+       ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         body_text = excluded.body_text,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at
+       WHERE EXISTS (
+         SELECT 1 FROM write_locks wl2
+         WHERE wl2.path = search_index.path
+           AND wl2.holder = ?
+           AND wl2.expires_at > ?
+       )`
+    : `INSERT INTO search_index (path, title, body_text, tags_json, revision, updated_at, synced_at)
+       VALUES (?, ?, ?, [], ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         body_text = excluded.body_text,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at,
+         synced_at = excluded.synced_at`;
 
-    const indexResult = await env.DB.prepare(indexSql)
+  let indexResult;
+  try {
+    indexResult = await env.DB.prepare(indexSql)
       .bind(
         ...(lockHolder
           ? [
@@ -1014,33 +1051,614 @@ export async function indexDocument(
           : [path, title, bodyText, revision, updatedAt, syncTime]),
       )
       .run();
-    // Only advance global sync status when this operation actually modified
-    // an index row AND the caller still holds the lock.
-    const changes = indexResult.meta?.changes ?? 0;
-    if (changes > 0 && lockHolder) {
-      await env.DB.prepare(
-        `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+  } catch (error) {
+    return {
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const changes = indexResult.meta?.changes ?? 0;
+  if (changes === 0) {
+    return lockHolder
+      ? { status: "skipped", reason: "lock-lost" }
+      : { status: "skipped", reason: "stale" };
+  }
+
+  // Advance global sync status only when this operation modified a row and the
+  // caller asked for sync advancement. Reconciliation advances sync metadata
+  // once, after winning the generation race, rather than per-row mid-run.
+  // Sync advancement is best-effort and does not alter the indexed status.
+  if (advanceSync !== false) {
+    try {
+      if (lockHolder) {
+        await env.DB.prepare(
+          `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
          WHERE excluded.synced_at > search_index_sync.synced_at
            AND EXISTS (
              SELECT 1 FROM write_locks
              WHERE path = ? AND holder = ? AND expires_at > ?
            )`,
-      )
-        .bind(syncTime, path, lockHolder, now)
-        .run();
-    } else if (changes > 0 && !lockHolder) {
-      await env.DB.prepare(
-        `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+        )
+          .bind(syncTime, path, lockHolder, now)
+          .run();
+      } else {
+        await env.DB.prepare(
+          `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
          ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
          WHERE excluded.synced_at > search_index_sync.synced_at`,
-      )
-        .bind(syncTime)
-        .run();
+        )
+          .bind(syncTime)
+          .run();
+      }
+    } catch {
+      // Sync metadata is best-effort; the index row itself was written.
+    }
+  }
+
+  return { status: "indexed", changes };
+}
+
+export interface ReconcileResult {
+  added: number;
+  updated: number;
+  removed: number;
+  skipped: number;
+  failed: number;
+  complete: boolean;
+  error?: string;
+}
+
+export interface ReconcileOptions {
+  mode?: "incremental" | "rebuild";
+  maxFiles?: number;
+}
+
+const RECONCILE_DELETE_CHUNK = 500;
+
+// Persist an intermediate reconciliation checkpoint (cursor / tree pin) without
+// advancing the generation. Gated by the current generation so a run that has
+// lost the ownership race cannot move the cursor.
+async function persistReconcileCursor(
+  env: Env,
+  mode: string,
+  treeSha: string,
+  cursorPath: string | null,
+  generation: number,
+  updatedAt: string,
+): Promise<boolean> {
+  const res = await env.DB.prepare(
+    `INSERT INTO reconciliation_state (id, mode, tree_sha, cursor_path, generation, last_enumerated_at, completed_at, updated_at)
+     VALUES (1, ?, ?, ?, ?, NULL, NULL, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       mode = excluded.mode,
+       tree_sha = excluded.tree_sha,
+       cursor_path = excluded.cursor_path,
+       generation = excluded.generation,
+       last_enumerated_at = excluded.last_enumerated_at,
+       completed_at = excluded.completed_at,
+       updated_at = excluded.updated_at
+     WHERE reconciliation_state.generation = ?`,
+  )
+    .bind(mode, treeSha, cursorPath, generation, updatedAt, generation)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+const RECONCILE_LEASE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const RECONCILE_LEASE_RENEW_THRESHOLD_MS = 60 * 1000; // renew with < 1 min left
+
+// Claim the reconciliation lease for this run. Only one run may hold the lease
+// at a time: the claim succeeds only when no active lease exists
+// (lease_expires_at is NULL or in the past). A crashed holder never blocks
+// forever because the lease expires and a later run can claim it.
+//
+// Returns { generation, holder } on success, or null when another run holds an
+// active lease (this run must not run concurrently). Generation is the
+// completion counter and is NOT bumped by claiming, so claiming a higher
+// generation is not sufficient to complete — only the lease holder can
+// promote the checkpoint.
+async function acquireReconcileLease(
+  env: Env,
+  now: string,
+  holder: string,
+): Promise<{ generation: number } | null> {
+  const expiresAt = new Date(Date.now() + RECONCILE_LEASE_TTL_MS).toISOString();
+  // Atomic claim: no row -> insert; existing row with no active lease -> claim
+  // it; existing row with an active lease -> changes = 0 (claim refused).
+  const claimRes = await env.DB.prepare(
+    `INSERT INTO reconciliation_state (id, mode, tree_sha, cursor_path, generation, lease_holder, lease_expires_at, last_enumerated_at, completed_at, updated_at)
+     VALUES (1, '', NULL, NULL, 0, ?, ?, NULL, NULL, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       lease_holder = excluded.lease_holder,
+       lease_expires_at = excluded.lease_expires_at,
+       updated_at = excluded.updated_at
+     WHERE reconciliation_state.lease_expires_at IS NULL
+        OR reconciliation_state.lease_expires_at < ?`,
+  )
+    .bind(holder, expiresAt, now, now)
+    .run();
+  if ((claimRes.meta?.changes ?? 0) === 0) {
+    return null;
+  }
+  const row = await env.DB.prepare(
+    `SELECT generation FROM reconciliation_state WHERE id = 1`,
+  )
+    .bind()
+    .first<{ generation: number }>();
+  return row ? { generation: row.generation ?? 0 } : null;
+}
+
+// Verify this run still holds the active lease. Returns false if the lease
+// expired or was taken by another run (this run is stale and must abort).
+async function assertReconcileLease(
+  env: Env,
+  holder: string,
+  now: string,
+): Promise<boolean> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT lease_holder, lease_expires_at FROM reconciliation_state WHERE id = 1`,
+    )
+      .bind()
+      .first<{
+        lease_holder: string | null;
+        lease_expires_at: string | null;
+      }>();
+    return (
+      row?.lease_holder === holder &&
+      (row.lease_expires_at === null || row.lease_expires_at > now)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Renew the lease expiry so a long-running run does not lose ownership mid-way.
+// Only the current holder can renew; returns true on success.
+async function renewReconcileLease(
+  env: Env,
+  holder: string,
+  now: string,
+): Promise<boolean> {
+  const expiresAt = new Date(Date.now() + RECONCILE_LEASE_TTL_MS).toISOString();
+  const res = await env.DB.prepare(
+    `UPDATE reconciliation_state
+     SET lease_expires_at = ?, updated_at = ?
+     WHERE id = 1 AND lease_holder = ? AND (lease_expires_at IS NULL OR lease_expires_at > ?)`,
+  )
+    .bind(expiresAt, now, holder, now)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+// Release the lease, only if held by this run. Called when a run finishes
+// (complete or incomplete) so the next scheduled/operator run can claim it.
+async function releaseReconcileLease(
+  env: Env,
+  holder: string,
+  now: string,
+): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE reconciliation_state
+     SET lease_holder = NULL, lease_expires_at = NULL, updated_at = ?
+     WHERE id = 1 AND lease_holder = ?`,
+  )
+    .bind(now, holder)
+    .run();
+}
+
+// Reconcile the D1 search index against the GitHub repository tree.
+//
+// GitHub is the source of truth. The index is disposable and rebuildable.
+// This function:
+//   1. Reads the default-branch tree (recursive) and pins its SHA.
+//   2. Resumes from a persisted cursor only when the pinned tree SHA still
+//      matches; a changed branch restarts the enumeration.
+//   3. Compares tree entries (type=blob, *.md) against search_index by path
+//      and content SHA (equality only), not timestamps or lexicographic SHA.
+//   4. Defers to canonical_revisions: a path whose canonical revision differs
+//      from the tree SHA is skipped (a proposal flow is authoritative there).
+//   5. Indexes new/modified Markdown by fetching content at the tree SHA.
+//   6. Removes index rows for paths absent from a COMPLETE enumeration.
+//
+// Safety rules:
+//   - A truncated tree or GitHub/D1 failure aborts before any deletion; a
+//     partial listing is never treated as evidence of deletions.
+//   - maxFiles bounds the number of changed files indexed per run. Hitting the
+//     bound persists a cursor and returns complete=false; the next run resumes
+//     from the cursor (forward progress, no reprocessing).
+//   - The checkpoint is promoted with a generation compare-and-swap. An older
+//     concurrent run that lost the race gets changes=0 and does not publish
+//     completion or advance search_index_sync.
+//   - Deletions run only after all changes are processed and the tree
+//     enumeration is complete; a partial deletion failure aborts without
+//     marking the run complete, and the next run retries idempotently.
+//
+// This deliberately does not take per-path write locks: reconciliation is an
+// operator/worker-triggered rebuild against canonical GitHub content. It
+// never rewrites canonical_revisions. Out-of-order PR merges can still leave
+// the index divergent from the default branch until reconciliation runs, and
+// a proposal write that lands after reconciliation begins may race with it;
+// canonical_revisions prevents reconciliation from regressing a path a
+// proposal has already advanced beyond the snapshot.
+export async function reconcileIndex(
+  env: Env,
+  opts: ReconcileOptions = {},
+): Promise<ReconcileResult> {
+  const mode = opts.mode ?? "incremental";
+  const maxFiles = opts.maxFiles ?? 100;
+  const now = new Date().toISOString();
+  const result: ReconcileResult = {
+    added: 0,
+    updated: 0,
+    removed: 0,
+    skipped: 0,
+    failed: 0,
+    complete: false,
+  };
+
+  // Read the existing checkpoint to support resumption and fencing.
+  let checkpoint: {
+    treeSha: string | null;
+    cursorPath: string | null;
+    generation: number;
+  } | null = null;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT tree_sha, cursor_path, generation FROM reconciliation_state WHERE id = 1`,
+    )
+      .bind()
+      .first<{
+        tree_sha: string | null;
+        cursor_path: string | null;
+        generation: number | null;
+      }>();
+    if (row) {
+      checkpoint = {
+        treeSha: row.tree_sha ?? null,
+        cursorPath: row.cursor_path ?? null,
+        generation: row.generation ?? 0,
+      };
     }
   } catch {
-    // Index sync is best-effort.
+    // Table not yet available (fresh deploy); start with no checkpoint.
   }
+
+  // Fetch the current default-branch tree SHA.
+  let branchSha: string;
+  try {
+    const refRes = await githubRequest(
+      env,
+      "/repos/" +
+        env.GITHUB_REPOSITORY +
+        "/git/ref/heads/" +
+        (env.GITHUB_DEFAULT_BRANCH ?? "main"),
+    );
+    if (!refRes.ok) throw new Error("TREE_REF_FAILED");
+    const refData = (await refRes.json()) as { object?: { sha?: string } };
+    const sha = refData.object?.sha;
+    if (!sha) throw new Error("TREE_REF_NO_SHA");
+    branchSha = sha;
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
+
+  // Pin this run to the snapshot. If the tree changed since the last
+  // checkpoint, discard the old cursor and start a fresh enumeration.
+  let treeSha = branchSha;
+  let cursorPath: string | null = null;
+  if (checkpoint?.treeSha && checkpoint.treeSha !== treeSha) {
+    cursorPath = null;
+  } else if (checkpoint?.treeSha === treeSha) {
+    cursorPath = checkpoint.cursorPath ?? null;
+  }
+
+  // Claim the reconciliation lease before any index mutation. The lease
+  // serializes runs so only one run mutates the search index at a time; a stale
+  // or concurrent run cannot delete, index, or publish while another run holds
+  // the lease.
+  const holder = `reconcile_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const claimed = await acquireReconcileLease(env, now, holder);
+  if (!claimed) {
+    // Another run holds an active lease; do not run concurrently.
+    result.complete = false;
+    result.error = "LEASE_HELD";
+    return result;
+  }
+  const capturedGeneration = claimed.generation;
+
+  // Fetch the full recursive tree.
+  let treeEntries: Array<{ path: string; sha: string }>;
+  try {
+    const treeRes = await githubRequest(
+      env,
+      `/repos/${env.GITHUB_REPOSITORY}/git/trees/${treeSha}?recursive=1`,
+    );
+    if (!treeRes.ok) throw new Error("TREE_FETCH_FAILED");
+    const treeData = (await treeRes.json()) as {
+      tree?: Array<{ path: string; type?: string; sha?: string }>;
+      truncated?: boolean;
+    };
+    // A truncated tree is not a complete enumeration. Never delete on it.
+    if (treeData.truncated) {
+      await releaseReconcileLease(env, holder, now);
+      result.error = "TREE_TRUNCATED";
+      return result;
+    }
+    treeEntries = (treeData.tree ?? [])
+      .filter((e) => e.type === "blob" && e.path.endsWith(".md") && e.sha)
+      .map((e) => ({ path: e.path!, sha: e.sha! }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  } catch (error) {
+    await releaseReconcileLease(env, holder, now);
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
+
+  const seen = new Map<string, string>();
+  for (const e of treeEntries) seen.set(e.path, e.sha);
+
+  // Load current index and canonical revision state.
+  let indexedMap = new Map<string, string>();
+  let canonicalMap = new Map<string, string>();
+  try {
+    const indexed = await env.DB.prepare(
+      `SELECT path, revision FROM search_index`,
+    )
+      .bind()
+      .all<{ path: string; revision: string }>();
+    indexedMap = new Map(
+      (indexed.results ?? []).map((r) => [r.path, r.revision]),
+    );
+    const canonical = await env.DB.prepare(
+      `SELECT path, revision FROM canonical_revisions`,
+    )
+      .bind()
+      .all<{ path: string; revision: string }>();
+    canonicalMap = new Map(
+      (canonical.results ?? []).map((r) => [r.path, r.revision]),
+    );
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+    return result;
+  }
+
+  // Determine the entries to process, resuming past the cursor and skipping
+  // paths a proposal has advanced beyond the snapshot.
+  const toProcess: Array<{ path: string; sha: string }> = [];
+  for (const [path, sha] of seen) {
+    if (cursorPath && path <= cursorPath) continue;
+    const canonicalRev = canonicalMap.get(path);
+    if (canonicalRev !== undefined && canonicalRev !== sha) {
+      result.skipped++;
+      continue;
+    }
+    const indexedRev = indexedMap.get(path);
+    if (indexedRev === undefined || indexedRev !== sha) {
+      toProcess.push({ path, sha });
+    } else {
+      result.skipped++;
+    }
+  }
+  const missing = [...indexedMap.keys()].filter((p) => !seen.has(p));
+
+  // Process changes in bounded batches. maxFiles counts changed files indexed
+  // (added + updated) per run. Stopping mid-batch persists a cursor so the
+  // next run resumes here.
+  let stopReason: string | null = null;
+  for (const entry of toProcess) {
+    if (result.added + result.updated >= maxFiles) {
+      stopReason = "MAX_FILES_REACHED";
+      break;
+    }
+    const contentRes = await githubRequest(
+      env,
+      `/repos/${env.GITHUB_REPOSITORY}/contents/${entry.path
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}?ref=${entry.sha}`,
+    );
+    if (!contentRes.ok) {
+      result.failed++;
+      stopReason = "CONTENT_FETCH_FAILED";
+      break;
+    }
+    let contentData: { content?: string; encoding?: string };
+    try {
+      contentData = (await contentRes.json()) as {
+        content?: string;
+        encoding?: string;
+      };
+    } catch {
+      result.failed++;
+      stopReason = "CONTENT_PARSE_FAILED";
+      break;
+    }
+    if (contentData.encoding !== "base64" || !contentData.content) {
+      result.failed++;
+      stopReason = "CONTENT_PARSE_FAILED";
+      break;
+    }
+    let content: string;
+    try {
+      content = Buffer.from(contentData.content, "base64").toString("utf8");
+    } catch {
+      result.failed++;
+      stopReason = "CONTENT_DECODE_FAILED";
+      break;
+    }
+    // Fence every index mutation: abort if this run no longer holds the lease
+    // (expired or taken by another run). Renew if the lease is near expiry so a
+    // long-running reconciliation does not lose ownership mid-way.
+    if (!(await assertReconcileLease(env, holder, now))) {
+      await releaseReconcileLease(env, holder, now);
+      result.complete = false;
+      result.error = "LOCK_LOST";
+      return result;
+    }
+    const leaseAgeMs = Date.now() - new Date(now).getTime();
+    if (
+      leaseAgeMs >
+      RECONCILE_LEASE_TTL_MS - RECONCILE_LEASE_RENEW_THRESHOLD_MS
+    ) {
+      await renewReconcileLease(env, holder, now);
+    }
+    const outcome = await indexDocument(
+      env,
+      entry.path,
+      content,
+      entry.sha,
+      now,
+      now,
+      undefined,
+      false,
+      false, // advanceSync: reconciliation publishes sync once, after promotion
+    );
+    if (outcome.status === "failed") {
+      result.failed++;
+      stopReason = outcome.error ?? "INDEX_WRITE_FAILED";
+      break;
+    }
+    if (outcome.status === "indexed") {
+      if (indexedMap.has(entry.path)) result.updated++;
+      else result.added++;
+      indexedMap.set(entry.path, entry.sha);
+    } else {
+      result.skipped++;
+    }
+    cursorPath = entry.path;
+    const persisted = await persistReconcileCursor(
+      env,
+      mode,
+      treeSha,
+      cursorPath,
+      capturedGeneration,
+      now,
+    );
+    if (!persisted) {
+      result.failed++;
+      stopReason = "CHECKPOINT_PERSIST_FAILED";
+      break;
+    }
+  }
+
+  // Any failure or bound hit means an incomplete run: no deletions, no final
+  // checkpoint promotion, no sync advancement.
+  if (stopReason) {
+    await releaseReconcileLease(env, holder, now);
+    result.complete = false;
+    result.error = stopReason;
+    return result;
+  }
+
+  // All changes processed. Apply deletions only against a complete
+  // enumeration, chunked to stay within D1 parameter bounds. Deletions are
+  // fenced on this run's lease: a run that no longer holds the lease cannot
+  // delete index rows another run may have just created.
+  if (missing.length > 0) {
+    if (!(await assertReconcileLease(env, holder, now))) {
+      await releaseReconcileLease(env, holder, now);
+      result.complete = false;
+      result.error = "LOCK_LOST";
+      return result;
+    }
+    for (let i = 0; i < missing.length; i += RECONCILE_DELETE_CHUNK) {
+      const chunk = missing.slice(i, i + RECONCILE_DELETE_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      let delRes;
+      try {
+        delRes = await env.DB.prepare(
+          `DELETE FROM search_index WHERE path IN (${placeholders})
+           AND EXISTS (
+             SELECT 1 FROM reconciliation_state rs
+             WHERE rs.id = 1
+               AND rs.lease_holder = ?
+               AND rs.lease_expires_at > ?
+           )`,
+        )
+          .bind(...chunk, holder, now)
+          .run();
+      } catch (error) {
+        await releaseReconcileLease(env, holder, now);
+        result.failed++;
+        result.error = error instanceof Error ? error.message : String(error);
+        result.complete = false;
+        return result;
+      }
+      result.removed += delRes.meta?.changes ?? 0;
+    }
+  }
+
+  // Promote the checkpoint with a generation compare-and-swap: advance
+  // generation by one only if this run still holds the lease and the generation
+  // matches what it captured at claim time. The lease is released as part of
+  // promotion so the next run can claim it. A run that lost the lease gets
+  // changes = 0 and must not publish completion or advance sync metadata.
+  const nextGeneration = capturedGeneration + 1;
+  let promoted = false;
+  try {
+    const res = await env.DB.prepare(
+      `INSERT INTO reconciliation_state (id, mode, tree_sha, cursor_path, generation, last_enumerated_at, completed_at, updated_at, lease_holder, lease_expires_at)
+       VALUES (1, ?, ?, NULL, ?, ?, ?, NULL, NULL)
+       ON CONFLICT(id) DO UPDATE SET
+         mode = excluded.mode,
+         tree_sha = excluded.tree_sha,
+         cursor_path = excluded.cursor_path,
+         generation = excluded.generation,
+         last_enumerated_at = excluded.last_enumerated_at,
+         completed_at = excluded.completed_at,
+         updated_at = excluded.updated_at,
+         lease_holder = NULL,
+         lease_expires_at = NULL
+       WHERE reconciliation_state.generation = ? AND lease_holder = ?`,
+    )
+      .bind(
+        mode,
+        treeSha,
+        nextGeneration,
+        now,
+        now,
+        now,
+        capturedGeneration,
+        holder,
+      )
+      .run();
+    promoted = (res.meta?.changes ?? 0) > 0;
+  } catch (error) {
+    result.failed++;
+    result.error = error instanceof Error ? error.message : String(error);
+    result.complete = false;
+    return result;
+  }
+
+  if (!promoted) {
+    // Lost the lease or the generation race; do not publish completion or
+    // advance sync metadata. Release the lease if we still hold it.
+    await releaseReconcileLease(env, holder, now);
+    result.complete = false;
+    result.error = "LOCK_LOST";
+    return result;
+  }
+
+  // Advance global sync metadata last, after the index is consistent. Only the
+  // run that won the checkpoint race advances this.
+  try {
+    await env.DB.prepare(
+      `INSERT INTO search_index_sync (id, synced_at) VALUES (1, ?)
+       ON CONFLICT(id) DO UPDATE SET synced_at = excluded.synced_at
+       WHERE excluded.synced_at > search_index_sync.synced_at`,
+    )
+      .bind(now)
+      .run();
+  } catch {
+    // Sync metadata is best-effort; the index and checkpoint are consistent.
+  }
+
+  result.complete = true;
+  return result;
 }
 
 function createServer(env: Env, agent: Agent) {
@@ -1319,7 +1937,86 @@ function createServer(env: Env, agent: Agent) {
     },
   );
 
+  // Operator-triggered reconciliation / rebuild. Gated on memory:write so it
+  // is not accessible to read-only agents. It is not unauthenticated: the MCP
+  // session already authenticates the agent via OAuth. The operation is
+  // bounded (maxFiles) and idempotent; it never modifies GitHub source files,
+  // only the disposable D1 search index.
+  server.registerTool(
+    "memory_reconcile_index",
+    {
+      description:
+        "Reconcile the D1 search index against the GitHub repository tree. Operator-only (memory:write). Bounded and idempotent.",
+      inputSchema: {
+        mode: z.enum(["incremental", "rebuild"]).default("incremental"),
+        maxFiles: z.number().min(1).max(1000).default(100),
+      },
+    },
+    async ({ mode, maxFiles }) => {
+      return handleReconcileIndex(env, agent, mode, maxFiles);
+    },
+  );
+
   return server;
+}
+
+// Operator-triggered reconciliation / rebuild. Exported so it can be unit
+// tested independently of the MCP server. Gated on memory:write so it is not
+// accessible to read-only agents; it is not unauthenticated because the MCP
+// session authenticates the agent via OAuth. Bounded and idempotent; it never
+// modifies GitHub source files, only the disposable D1 search index.
+export async function handleReconcileIndex(
+  env: Env,
+  agent: Agent,
+  mode: "incremental" | "rebuild",
+  maxFiles: number,
+): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
+  if (!hasScope(agent, "memory:write")) {
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      "deny",
+      "POLICY_DENIED",
+    );
+    return {
+      isError: true,
+      content: [{ type: "text", text: "Access denied." }],
+    };
+  }
+  try {
+    const report = await reconcileIndex(env, { mode, maxFiles });
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      report.complete ? "allow" : "error",
+      report.complete ? "RECONCILED" : (report.error ?? "INCOMPLETE"),
+    );
+    return {
+      content: [{ type: "text", text: JSON.stringify(report) }],
+    };
+  } catch (error) {
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      "search_index",
+      "error",
+      "RECONCILE_EXCEPTION",
+    );
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Reconciliation failed: " + String(error),
+        },
+      ],
+    };
+  }
 }
 
 export async function searchIndex(
@@ -2391,8 +3088,41 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
+    // Bounded, idempotent scheduled reconciliation. It runs under waitUntil so
+    // it does not block the response, and its result is surfaced through the
+    // reconciliation checkpoint rather than silently discarded. Cleanup tasks
+    // run concurrently; a reconciliation failure is recorded in the checkpoint
+    // and does not mask cleanup outcomes.
     ctx.waitUntil(
       Promise.all([
+        (async () => {
+          try {
+            const report = await reconcileIndex(env, {
+              mode: "incremental",
+              maxFiles: 100,
+            });
+            if (!report.complete) {
+              console.error(
+                "Scheduled reconciliation incomplete: " +
+                  (report.error ?? "bound-reached") +
+                  " (added=" +
+                  report.added +
+                  ", updated=" +
+                  report.updated +
+                  ", removed=" +
+                  report.removed +
+                  ", failed=" +
+                  report.failed +
+                  ")",
+              );
+            }
+          } catch (error) {
+            console.error(
+              "Scheduled reconciliation failed: " +
+                (error instanceof Error ? error.message : String(error)),
+            );
+          }
+        })(),
         cleanupBackups(env, ctx),
         cleanupAuditLog(env),
         cleanupProposalIndex(env),

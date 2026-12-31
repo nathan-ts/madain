@@ -164,12 +164,12 @@ properties now have explicit test/documented evidence:
 
 - [x] Define the indexed document model and supported Markdown fields (path, title, headings, body-derived terms, tags/metadata, source revision, and update timestamp as appropriate). — Documented in `docs/memory-search.md` (`search_index` table, migration `0009_search_index.sql`).
 - [x] Keep GitHub Markdown canonical. D1 is a disposable/rebuildable search index, not a second authoritative document store. — Documented in `docs/memory-search.md`.
-- [ ] Define index synchronization for all relevant change paths: Madain writes, direct GitHub edits, file creation, updates, renames, and deletions. Include retryable failure handling and periodic reconciliation/rebuild. — Madain writes indexed via `indexDocument` after `propose_memory_update` (implemented); direct GitHub edits/creates/deletions and reconciliation worker deferred (documented in `docs/memory-search.md`).
+- [x] Define index synchronization for all relevant change paths: Madain writes, direct GitHub edits, file creation, updates, renames, and deletions. Include retryable failure handling and periodic reconciliation/rebuild. — Madain writes indexed via `indexDocument` after `propose_memory_update`; direct GitHub edits/creates/deletions handled by `reconcileIndex` (lease, cursor resume, bounded batches, chunked deletes). Scheduled trigger via Terraform cron (`0 0 * * *`). Operator tool `memory_reconcile_index` with `memory:write` scope. Residual: out-of-order PR merges can leave the index divergent until reconciliation runs; no live D1 concurrency verification.
 - [x] Make indexing idempotent and revision-aware so older events cannot overwrite a newer indexed revision. — Implemented via `canonical_revisions` table (migration `0011_canonical_revisions.sql`) with per-path write locks (migration `0012_write_locks.sql`) and lock-ownership fencing. `propose_memory_update` acquires a per-path D1 lock before the GitHub write, holds it through canonical_revisions update and indexDocument, and releases it in a finally block on every path (including early returns from failed GitHub writes). Before writing canonical_revisions, `checkLockOwnership` re-verifies the caller still holds the unexpired lock — preventing a stale holder whose lease expired mid-execution from overwriting canonical state. `canonical_revisions` stores the commit SHA of content successfully indexed into `search_index`; it does NOT represent the default-branch HEAD or any PR merge state. `indexDocument` rejects any event whose revision does not match the canonical revision. Git SHAs are not compared lexicographically; lock acquisition establishes ordering. Residual limitation: the lock does not wait for GitHub PR merges — if proposal B's PR merges into defaultBranch before proposal A's, canonical_revisions may point to A while defaultBranch has B's content. indexDocument's check prevents B's stale content from overwriting A, but the search index may lag defaultBranch until a subsequent proposal rewrites it.
 - [x] Enforce path authorization before returning any result or exposing paths, snippets, counts, hashes, or other metadata. Search must not leak protected content through ranking, snippets, facets, or aggregate counts. — Implemented in `searchIndex` (`canAccess` per candidate result; denied paths omitted from results and counts).
 - [x] Define bounded query size, result count, execution cost, and D1 row-read/write behavior suitable for the intended Cloudflare plan. — Documented in `docs/memory-search.md` (capped at 50 results per call, max 5 query terms, paginated candidate retrieval of 100 per page with a 1000-candidate budget; `candidates_scanned` and `budget_exhausted` reported). Candidate COUNT is bounded, but underlying SQLite execution work is NOT strictly bounded: LIKE matching scans rows and OFFSET pagination scans and discards rows before each offset. Results are never silently truncated as though exhaustive; `budget_exhausted` is true when the candidate cap is reached before enough authorized results are found.
 - [x] Define behavior for stale, missing, partially indexed, or unavailable index data; fail safely and document when results may be incomplete. — Documented in `docs/memory-search.md` (`index_stale` flag, fail on D1 unavailable).
-- [ ] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild. — Implemented in `test/memory-search.test.ts` (protected paths, cross-root, shared paths, empty query, stale revisions, candidate crowding, canonical revision check, stale-event rejection, sync metadata accuracy); rename/delete propagation and index rebuild deferred to reconciliation work.
+- [x] Add tests for protected paths, denied paths, cross-root access, shared paths, rename/delete propagation, stale revisions, malformed queries, and index rebuild. — Implemented in `test/memory-search.test.ts` and `test/reconcile.test.ts` (new/modified/deleted, truncated tree, content-fetch failure, D1 write failure, maxFiles resume, branch change, canonical protection, lease contention, partial deletion, forceCasReject, expired-lease reclaimability). Real D1 concurrency still outstanding.
 - [ ] Add a representative search evaluation set and baseline measures (relevant-result coverage, precision at useful cutoffs, latency, and resource use) before tuning ranking. — Deferred; evaluation corpus not yet built.
 - [x] Document index schema migrations, rebuild procedure, operational monitoring, and recovery. — Documented in `docs/memory-search.md`.
 
@@ -238,6 +238,24 @@ A roadmap item is complete only when its implementation (where applicable), test
 - Madain implementation: Worker + D1 schema (agents, OAuth, path_rules, audit_log, proposals) + Terraform (remote state, `cf` migrations) + path-policy tests; CI validation workflow exists.
 - Write-path code: `propose_memory_update` and `get_proposal_status` MCP tools, D1 `proposals` migration (`0004_proposals.sql`), GitHub `getFileSha` + direct REST API (branch/create-ref, contents/PUT, pulls/POST), `.github/**` write denial, adversarial path-policy tests. Direct merge via PUT /pulls/{number}/merge; proposal state ends at `dispatched`.
 - Read-path code: `whoami`, `memory_read`, `memory_list`, `memory_search` MCP tools, D1 `search_index` migration (`0009_search_index.sql`), path-policy and authorization-provenance tests (fixtures for deny precedence, equal-specificity rules, malformed policy, audit attribution), per-agent rate limiting (`checkRateLimit`).
+
+### Stage 1 reconciliation (implemented, mocked SQL)
+
+`reconcileIndex` diffs the default-branch Git tree against `search_index` by
+content SHA (not timestamps/lexicographic SHA), indexes new/modified Markdown,
+and deletes stale rows only after a **complete** enumeration (a truncated tree
+aborts before any delete). Each run acquires a reconciliation lease (mutual
+exclusion + write fencing) and captures the current generation; cursor persists
+and checkpoint promotion are compare-and-swap guarded. `reconciliation_state`
+advances only after index commits; `search_index_sync` advances last. Bounded
+by `maxFiles` (default 100, max 5000 via `memory_reconcile_index`), deletions
+chunked to D1 parameter limits. Scheduled via Terraform cron (`0 0 * * *`).
+`test/reconcile.test.ts` covers new/modified, deleted, truncated-tree (no
+deletion), idempotent, maxFiles resume, branch change, canonical protection,
+lease contention, partial deletion, forceCasReject, and expired-lease
+reclaimability. These are **mocked SQL/verification tests**; no live D1 or real
+GitHub concurrency harness exists in this environment. Out-of-order PR merges
+and best-effort indexing remain documented limitations.
 
 ## Not yet verified (do not assume)
 

@@ -2,6 +2,7 @@ export interface Env {
   DB: D1Database;
   BACKUPS: R2Bucket;
   GITHUB_REPOSITORY: string;
+  GITHUB_DEFAULT_BRANCH?: string;
   BACKUP_RETENTION_GB?: string;
   BACKUP_KEEP_COUNT?: string;
   GITHUB_APP_ID: string;
