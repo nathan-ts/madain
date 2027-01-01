@@ -236,17 +236,48 @@ const PR_RECONCILIATION_PER_PAGE = 100;
 // Extract the proposal_id recorded in a PR body's durable metadata JSON block
 // and compare it exactly. This avoids false positives from arbitrary body
 // substring matches.
-// Extract the proposal_id from a PR body's durable metadata JSON and compare
-// it exactly. Returns a discriminated result so a non-string body (malformed
-// entry) is reported as malformed rather than silently treated as a match or
-// absence. Never throws.
+// The marker and fence the Worker writes around the durable proposal metadata
+// JSON block in a PR body. Extracting proposal_id only from this designated
+// block ensures a matching string elsewhere in the body cannot cause a wrong
+// adoption.
+const PR_METADATA_MARKER = "**Proposal metadata (durable archive):**";
+const PR_METADATA_FENCE = "```json";
+
+// Extract the proposal_id from the designated metadata JSON block in a PR
+// body and compare it exactly. Returns a discriminated result: "string" with
+// an id (null when the block is absent or lacks proposal_id), or "malformed"
+// when the marker is present but the fence/JSON cannot be parsed as a JSON
+// object with a string proposal_id. Never throws.
 function extractProposalIdFromPrBody(
   body: unknown,
 ): { kind: "string"; id: string | null } | { kind: "malformed" } {
   if (body === null || body === undefined) return { kind: "string", id: null };
   if (typeof body !== "string") return { kind: "malformed" };
-  const match = body.match(/"proposal_id"\s*:\s*"([^"]+)"/);
-  return { kind: "string", id: match ? match[1] : null };
+  const markerIdx = body.indexOf(PR_METADATA_MARKER);
+  if (markerIdx === -1) return { kind: "string", id: null }; // not our block
+  const afterMarker = body.slice(markerIdx + PR_METADATA_MARKER.length);
+  const fenceStart = afterMarker.indexOf(PR_METADATA_FENCE);
+  if (fenceStart === -1) return { kind: "malformed" };
+  // Content begins on the line after the opening fence.
+  const afterFence = fenceStart + PR_METADATA_FENCE.length;
+  const newline = afterMarker.indexOf("\n", afterFence);
+  const contentStart = newline === -1 ? afterFence : newline + 1;
+  const fenceEnd = afterMarker.indexOf("```", contentStart);
+  if (fenceEnd === -1) return { kind: "malformed" }; // unterminated fence
+  const jsonText = afterMarker.slice(contentStart, fenceEnd);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { kind: "malformed" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { kind: "malformed" };
+  }
+  const pid = (parsed as Record<string, unknown>).proposal_id;
+  if (pid === undefined || pid === null) return { kind: "string", id: null };
+  if (typeof pid !== "string") return { kind: "malformed" };
+  return { kind: "string", id: pid };
 }
 
 // Reconcile a proposal against GitHub PRs. Returns a confirmed match, a

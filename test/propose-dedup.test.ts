@@ -43,6 +43,16 @@ const writeRule: PathRule = {
 
 const repo = "nathan-ts/madain";
 
+// Build a PR body in the exact durable metadata format the Worker writes:
+// a designated metadata JSON fenced block. Used by reconciliation tests.
+function prMetadataBody(proposalId: string): string {
+  return (
+    "summary\n\n---\n\n**Proposal metadata (durable archive):**\n\n```json\n" +
+    JSON.stringify({ proposal_id: proposalId }, null, 2) +
+    "\n```\n\nGitHub's PR and commit history are the durable record."
+  );
+}
+
 function okResp(jsonData: unknown, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -350,7 +360,7 @@ describe("proposeMemoryUpdate idempotency and recovery", () => {
               {
                 number: 9,
                 html_url: `https://github.com/${repo}/pull/9`,
-                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+                body: prMetadataBody(proposalId),
               },
             ],
             200,
@@ -1096,7 +1106,7 @@ describe("retention cleanup boundaries", () => {
               {
                 number: 12,
                 html_url: `https://github.com/${repo}/pull/12`,
-                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+                body: prMetadataBody(proposalId),
               },
             ],
             200,
@@ -1197,7 +1207,7 @@ describe("retention cleanup boundaries", () => {
               {
                 number: 999,
                 html_url: `https://github.com/${repo}/pull/999`,
-                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+                body: prMetadataBody(proposalId),
               },
             ],
             200,
@@ -1342,5 +1352,65 @@ describe("retention cleanup boundaries", () => {
       (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
     );
     expect(createCalls.length).toBe(0);
+  });
+  it("ignores proposal_id outside the designated metadata block (false adoption prevented)", async () => {
+    const proposalId = "old-prop-outside";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({ object: { sha: "abc123" } });
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST")
+          return okResp({}, 201);
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 15,
+                html_url: `https://github.com/${repo}/pull/15`,
+                // Mentions the target proposal_id elsewhere, but the
+                // designated metadata block has a different proposal_id.
+                body:
+                  `summary\n\n---\n\n**Proposal metadata (durable archive):**\n\n` +
+                  `\`\`\`json\n${JSON.stringify({ proposal_id: "different-id" }, null, 2)}\n\`\`\`\n` +
+                  `\nReferences ${proposalId} in prose but the metadata block says different-id.`,
+              },
+            ],
+            200,
+          );
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST")
+          return okResp({}, 201);
+        if (
+          path.startsWith(`/repos/${repo}/contents/`) &&
+          options.method === "PUT"
+        )
+          return okResp({ commit: { sha: "def456" } });
+        if (path === `/repos/${repo}/pulls` && options.method === "POST")
+          return okResp(
+            { number: 5, html_url: `https://github.com/${repo}/pull/5` },
+            201,
+          );
+        if (path === `/repos/${repo}/pulls/5/merge` && options.method === "PUT")
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    // Should create a new PR (no adoption) because the metadata block differs.
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.pr_number).toBe(5);
   });
 });
