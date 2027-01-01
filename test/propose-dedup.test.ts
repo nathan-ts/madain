@@ -1264,4 +1264,83 @@ describe("retention cleanup boundaries", () => {
     );
     expect(createCalls.length).toBe(0);
   });
+  it("malformed PR entry (empty html_url) is inconclusive and never creates a new PR", async () => {
+    const proposalId = "old-prop-url";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // Body matches but html_url is empty/malformed → inconclusive.
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 14,
+                html_url: "",
+                body: `{"proposal_id": "${proposalId}"}`,
+              },
+            ],
+            200,
+          );
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    expect((result.content![0] as any).text).toContain("inconclusive");
+    const newCalls = mockGithubRequest.mock.calls;
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+  });
+
+  it("PR entry with a non-positive or unsafe number is inconclusive and never creates a new PR", async () => {
+    const proposalId = "old-prop-num";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // Body matches but number is 0 (invalid) → inconclusive.
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 0,
+                html_url: `https://github.com/${repo}/pull/0`,
+                body: `{"proposal_id": "${proposalId}"}`,
+              },
+            ],
+            200,
+          );
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    expect((result.content![0] as any).text).toContain("inconclusive");
+    const newCalls = mockGithubRequest.mock.calls;
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+  });
 });

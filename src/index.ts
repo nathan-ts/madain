@@ -297,7 +297,17 @@ async function findExistingPrByProposalId(
       }
       if (prs.length === 0) break;
       for (const pr of prs) {
-        if (typeof pr?.number !== "number") {
+        // Validate the PR's numeric identity and URL before returning found.
+        // A malformed entry is inconclusive so a bad value is never persisted
+        // as a proposal's PR reference.
+        if (
+          typeof pr?.number !== "number" ||
+          !Number.isSafeInteger(pr.number) ||
+          pr.number <= 0
+        ) {
+          return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
+        }
+        if (typeof pr?.html_url !== "string" || pr.html_url === "") {
           return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
         }
         const extracted = extractProposalIdFromPrBody(pr.body);
@@ -308,7 +318,7 @@ async function findExistingPrByProposalId(
           return {
             kind: "found",
             number: pr.number,
-            html_url: pr.html_url ?? "",
+            html_url: pr.html_url,
           };
         }
       }
