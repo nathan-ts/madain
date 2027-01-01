@@ -6,15 +6,13 @@ Madain is a remote MCP server over HTTPS using Streamable HTTP. Clients connect 
 
 ## Connection details
 
-| Setting | Value |
-| --- | --- |
-| Transport | Streamable HTTP |
-| MCP endpoint | `https://<your-worker-host>/mcp` |
-| Authentication | Bearer token or OAuth 2.1, depending on client support |
-| OAuth authorization endpoint | `https://<your-worker-host>/oauth/authorize` |
-| OAuth token endpoint | `https://<your-worker-host>/oauth/token` |
-| OAuth metadata | `https://<your-worker-host>/.well-known/oauth-authorization-server` |
-| Resource metadata | `https://<your-worker-host>/.well-known/oauth-protected-resource` |
+- **Transport:** Streamable HTTP
+- **MCP endpoint:** `https://<your-worker-host>/mcp`
+- **Authentication:** bearer token or OAuth 2.1, depending on client support
+- **OAuth authorization endpoint:** `https://<your-worker-host>/oauth/authorize`
+- **OAuth token endpoint:** `https://<your-worker-host>/oauth/token`
+- **OAuth metadata:** `https://<your-worker-host>/.well-known/oauth-authorization-server`
+- **Resource metadata:** `https://<your-worker-host>/.well-known/oauth-protected-resource`
 
 Use the exact Worker/custom-domain hostname supplied by the deployment owner. Do not assume the example hostname is yours.
 
