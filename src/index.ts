@@ -236,12 +236,17 @@ const PR_RECONCILIATION_PER_PAGE = 100;
 // Extract the proposal_id recorded in a PR body's durable metadata JSON block
 // and compare it exactly. This avoids false positives from arbitrary body
 // substring matches.
+// Extract the proposal_id from a PR body's durable metadata JSON and compare
+// it exactly. Returns a discriminated result so a non-string body (malformed
+// entry) is reported as malformed rather than silently treated as a match or
+// absence. Never throws.
 function extractProposalIdFromPrBody(
-  body: string | null | undefined,
-): string | null {
-  if (!body) return null;
+  body: unknown,
+): { kind: "string"; id: string | null } | { kind: "malformed" } {
+  if (body === null || body === undefined) return { kind: "string", id: null };
+  if (typeof body !== "string") return { kind: "malformed" };
   const match = body.match(/"proposal_id"\s*:\s*"([^"]+)"/);
-  return match ? match[1] : null;
+  return { kind: "string", id: match ? match[1] : null };
 }
 
 // Reconcile a proposal against GitHub PRs. Returns a confirmed match, a
@@ -296,7 +301,10 @@ async function findExistingPrByProposalId(
           return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
         }
         const extracted = extractProposalIdFromPrBody(pr.body);
-        if (extracted !== null && extracted === proposalId) {
+        if (extracted.kind === "malformed") {
+          return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
+        }
+        if (extracted.id !== null && extracted.id === proposalId) {
           return {
             kind: "found",
             number: pr.number,

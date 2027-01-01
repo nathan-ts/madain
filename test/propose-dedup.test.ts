@@ -1223,4 +1223,45 @@ describe("retention cleanup boundaries", () => {
     const body = JSON.parse((result.content![0] as any).text);
     expect(body.pr_number).toBe(999);
   });
+  it("malformed PR entry (non-string body) is inconclusive and never creates a new PR", async () => {
+    const proposalId = "old-prop-body";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // GitHub returns a PR entry whose body is a non-string (malformed).
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 13,
+                html_url: `https://github.com/${repo}/pull/13`,
+                body: 123,
+              },
+            ],
+            200,
+          );
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    const text = (result.content![0] as any).text;
+    expect(text).toContain("inconclusive");
+    // No new PR created.
+    const newCalls = mockGithubRequest.mock.calls;
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+  });
 });
