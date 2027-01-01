@@ -1,5 +1,7 @@
 # Muse — Madain MCP authentication & onboarding
 
+For setup instructions across Gemini, Claude, ChatGPT and other clients, see [Connect a chat client to Madain](client-setup.md). This page retains the detailed owner-enrollment and credential-materialization flow.
+
 This guide shows how Muse authenticates against the Madain MCP Worker and obtains credentials. No Terraform, D1, or infra secrets are needed by Muse — only the Worker URL and the credentials issued below.
 
 ## Prerequisites
@@ -64,10 +66,10 @@ The owner sets `status='approved'` on the `pending_registrations` row in the Clo
 
 ## Step 3 — Poll for credentials
 
-Muse sends `GET` (with JSON body) to `/onboard/status`:
+Muse sends `GET` (with a JSON body) to `/onboard/status`. This endpoint currently requires GET; a POST request returns HTTP 405:
 
 ```http
-POST https://madain.<subdomain>.workers.dev/onboard/status
+GET https://madain.<subdomain>.workers.dev/onboard/status
 Content-Type: application/json
 
 {
