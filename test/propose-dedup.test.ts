@@ -70,6 +70,8 @@ function githubResponses() {
         options.method === "PUT"
       )
         return okResp({ commit: { sha: "def456" } });
+      if (path.startsWith(`/repos/${repo}/pulls?state=`))
+        return okResp([], 200);
       if (path === `/repos/${repo}/pulls` && options.method === "POST")
         return okResp(
           { number: 5, html_url: `https://github.com/${repo}/pull/5` },
@@ -924,5 +926,301 @@ describe("retention cleanup boundaries", () => {
     await cleanupProposalIndex({ DB: db } as any);
     expect(calls.length).toBe(1);
     expect(typeof calls[0][0]).toBe("string");
+  });
+
+  it("inconclusive search (HTTP error) never creates a new PR", async () => {
+    const callsBefore = mockGithubRequest.mock.calls.length;
+    const proposalId = "old-prop-err";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // GitHub returns 500 for the PR list → inconclusive.
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(null, 500);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    const text = (result.content![0] as any).text;
+    expect(text).toContain("inconclusive");
+    // No new PR created.
+    const newCalls = mockGithubRequest.mock.calls.slice(callsBefore);
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+  });
+
+  it("rate limit (429) is inconclusive and never creates a new PR", async () => {
+    const callsBefore = mockGithubRequest.mock.calls.length;
+    const proposalId = "old-prop-rl";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(null, 429);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    const text = (result.content![0] as any).text;
+    expect(text).toContain("inconclusive");
+    const newCalls = mockGithubRequest.mock.calls.slice(callsBefore);
+    const createCalls = newCalls.filter(
+      (c: any) => c[2]?.method === "POST" && c[1].endsWith("/pulls"),
+    );
+    expect(createCalls.length).toBe(0);
+  });
+
+  it("malformed response (non-array) is inconclusive", async () => {
+    const proposalId = "old-prop-mal";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp({ not: "an array" }, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).toBe(true);
+    expect((result.content![0] as any).text).toContain("inconclusive");
+  });
+
+  it("false-positive substring match is not adopted", async () => {
+    const proposalId = "old-prop-fp";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    // PR body contains proposalId as a substring but the exact proposal_id
+    // in the metadata JSON differs.
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({ object: { sha: "abc123" } });
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST")
+          return okResp({}, 201);
+        if (
+          path.startsWith(`/repos/${repo}/contents/`) &&
+          options.method === "PUT"
+        )
+          return okResp({ commit: { sha: "def456" } });
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 11,
+                html_url: `https://github.com/${repo}/pull/11`,
+                body: `text mentioning ${proposalId} but metadata says {"proposal_id": "other-id"}`,
+              },
+            ],
+            200,
+          );
+        if (path === `/repos/${repo}/pulls` && options.method === "POST")
+          return okResp(
+            { number: 5, html_url: `https://github.com/${repo}/pull/5` },
+            201,
+          );
+        if (path === `/repos/${repo}/pulls/5/merge` && options.method === "PUT")
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    // Should create a new PR (no adoption) because exact match failed.
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.pr_number).toBe(5); // new PR created
+  });
+
+  it("exact proposal_id match adopts the existing PR", async () => {
+    const proposalId = "old-prop-exact";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp(
+            [
+              {
+                number: 12,
+                html_url: `https://github.com/${repo}/pull/12`,
+                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+              },
+            ],
+            200,
+          );
+        if (
+          path === `/repos/${repo}/pulls/12/merge` &&
+          options.method === "PUT"
+        )
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.pr_number).toBe(12);
+  });
+
+  it("confirmed absence (empty list) proceeds to create a new PR", async () => {
+    const proposalId = "old-prop-absent";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({ object: { sha: "abc123" } });
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST")
+          return okResp({}, 201);
+        if (
+          path.startsWith(`/repos/${repo}/contents/`) &&
+          options.method === "PUT"
+        )
+          return okResp({ commit: { sha: "def456" } });
+        if (path.startsWith(`/repos/${repo}/pulls?state=`))
+          return okResp([], 200);
+        if (path === `/repos/${repo}/pulls` && options.method === "POST")
+          return okResp(
+            { number: 5, html_url: `https://github.com/${repo}/pull/5` },
+            201,
+          );
+        if (path === `/repos/${repo}/pulls/5/merge` && options.method === "PUT")
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.pr_number).toBe(5);
+  });
+
+  it("pagination beyond 300 finds a PR on page 4", async () => {
+    const proposalId = "old-prop-page4";
+    const db = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: proposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    mockGithubRequest.mockImplementation(
+      async (_env: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({ object: { sha: "abc123" } });
+        if (path.startsWith(`/repos/${repo}/pulls?state=`)) {
+          const pageMatch = path.match(/page=(\d+)/);
+          const page = pageMatch ? parseInt(pageMatch[1], 10) : 1;
+          if (page < 4) {
+            // Full page of 100 (no match).
+            return okResp(
+              Array.from({ length: 100 }, (_, i) => ({
+                number: page * 100 + i,
+                html_url: `https://github.com/${repo}/pull/${page * 100 + i}`,
+                body: "unrelated",
+              })),
+              200,
+            );
+          }
+          return okResp(
+            [
+              {
+                number: 999,
+                html_url: `https://github.com/${repo}/pull/999`,
+                body: `metadata\n{"proposal_id": "${proposalId}"}\n`,
+              },
+            ],
+            200,
+          );
+        }
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST")
+          return okResp({}, 201);
+        if (
+          path.startsWith(`/repos/${repo}/contents/`) &&
+          options.method === "PUT"
+        )
+          return okResp({ commit: { sha: "def456" } });
+        if (
+          path === `/repos/${repo}/pulls/999/merge` &&
+          options.method === "PUT"
+        )
+          return okResp({}, 200);
+        return okResp(null, 404);
+      },
+    );
+    const result = await proposeMemoryUpdate(makeEnv(db), agent, params);
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse((result.content![0] as any).text);
+    expect(body.pr_number).toBe(999);
   });
 });

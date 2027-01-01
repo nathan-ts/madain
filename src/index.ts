@@ -217,43 +217,104 @@ export function scanForSecrets(text: string): string[] {
 
 export { cleanupAuditLog, cleanupProposalIndex };
 
-// Find an existing open or merged PR whose body references proposalId by
-// listing the repository's PRs and matching the durable metadata JSON. This
-// recovers a PR that was created but whose D1 pr_number/pr_url write did not
-// complete, preventing a duplicate PR on retry. Returns null if none found.
+// Result of reconciling a proposal against GitHub PRs. Distinguishes a
+// confirmed match, a confirmed absence (exhaustive search completed with no
+// match), and an inconclusive search (failure/incompleteness) so callers can
+// fail closed instead of silently creating a duplicate PR.
+type PrReconciliationResult =
+  | { kind: "found"; number: number; html_url: string }
+  | { kind: "not_found" }
+  | { kind: "inconclusive"; reason: string };
+
+// Maximum pages enumerated per PR state before declaring the search
+// inconclusive. Bounds Worker execution time while still covering large
+// repositories; an inconclusive result is retryable rather than a silent
+// "not found".
+const PR_RECONCILIATION_MAX_PAGES = 20;
+const PR_RECONCILIATION_PER_PAGE = 100;
+
+// Extract the proposal_id recorded in a PR body's durable metadata JSON block
+// and compare it exactly. This avoids false positives from arbitrary body
+// substring matches.
+function extractProposalIdFromPrBody(
+  body: string | null | undefined,
+): string | null {
+  if (!body) return null;
+  const match = body.match(/"proposal_id"\s*:\s*"([^"]+)"/);
+  return match ? match[1] : null;
+}
+
+// Reconcile a proposal against GitHub PRs. Returns a confirmed match, a
+// confirmed absence, or an inconclusive result when the search could not be
+// completed safely. Never throws; failures are reported as inconclusive so
+// callers can fail closed and retry.
 async function findExistingPrByProposalId(
   env: Env,
   repo: string,
   proposalId: string,
-): Promise<{ number: number; html_url: string } | null> {
-  const needles = [
-    `"proposal_id": "${proposalId}"`,
-    `"proposal_id":"${proposalId}"`,
-    proposalId,
-  ];
+): Promise<PrReconciliationResult> {
   for (const state of ["open", "closed"]) {
-    for (let page = 1; page <= 3; page++) {
-      const resp = await githubRequest(
-        env,
-        `/repos/${repo}/pulls?state=${state}&per_page=100&page=${page}`,
-      );
-      if (!resp.ok) continue;
-      const prs = (await resp.json()) as Array<{
+    let page = 1;
+    while (page <= PR_RECONCILIATION_MAX_PAGES) {
+      let resp: Response;
+      try {
+        resp = await githubRequest(
+          env,
+          `/repos/${repo}/pulls?state=${state}&per_page=${PR_RECONCILIATION_PER_PAGE}&page=${page}`,
+        );
+      } catch (err) {
+        return {
+          kind: "inconclusive",
+          reason: "GITHUB_REQUEST_FAILED",
+        };
+      }
+      if (!resp.ok) {
+        // Rate limits, auth errors, and server errors are all inconclusive:
+        // we cannot distinguish "no PR" from "search failed".
+        return {
+          kind: "inconclusive",
+          reason: "GITHUB_HTTP_" + resp.status,
+        };
+      }
+      let prs: Array<{
         number: number;
         html_url?: string;
         body?: string | null;
       }>;
-      if (!Array.isArray(prs) || prs.length === 0) break;
+      try {
+        const parsed = await resp.json();
+        if (!Array.isArray(parsed)) {
+          return { kind: "inconclusive", reason: "MALFORMED_RESPONSE" };
+        }
+        prs = parsed as typeof prs;
+      } catch {
+        return { kind: "inconclusive", reason: "MALFORMED_JSON" };
+      }
+      if (prs.length === 0) break;
       for (const pr of prs) {
-        const body = pr.body ?? "";
-        if (needles.some((n) => body.includes(n))) {
-          return { number: pr.number, html_url: pr.html_url ?? "" };
+        if (typeof pr?.number !== "number") {
+          return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
+        }
+        const extracted = extractProposalIdFromPrBody(pr.body);
+        if (extracted !== null && extracted === proposalId) {
+          return {
+            kind: "found",
+            number: pr.number,
+            html_url: pr.html_url ?? "",
+          };
         }
       }
-      if (prs.length < 100) break;
+      if (prs.length < PR_RECONCILIATION_PER_PAGE) break;
+      page += 1;
+      if (page > PR_RECONCILIATION_MAX_PAGES) {
+        return {
+          kind: "inconclusive",
+          reason: "PAGINATION_LIMIT_EXCEEDED",
+        };
+      }
     }
   }
-  return null;
+  return { kind: "not_found" };
 }
 
 export async function proposeMemoryUpdate(
@@ -515,11 +576,40 @@ export async function proposeMemoryUpdate(
       existing?.state === "dispatched" || existing?.state === "merged";
     if (existing && !existingIsTerminal) {
       if (existing.pr_number == null) {
-        recoveredPr = await findExistingPrByProposalId(
+        const reconciliation = await findExistingPrByProposalId(
           env,
           env.GITHUB_REPOSITORY,
           effectiveProposalId,
         );
+        if (reconciliation.kind === "inconclusive") {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            canonical,
+            "error",
+            "PR_RECONCILIATION_INCONCLUSIVE",
+          );
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  "Proposal reconciliation with GitHub was inconclusive (" +
+                  reconciliation.reason +
+                  "); retry later. No new PR was created.",
+              },
+            ],
+          };
+        }
+        if (reconciliation.kind === "found") {
+          recoveredPr = {
+            number: reconciliation.number,
+            html_url: reconciliation.html_url,
+          };
+        }
+        // kind === "not_found": no existing PR; proceed to create one.
       } else {
         recoveredPr = {
           number: existing.pr_number,
