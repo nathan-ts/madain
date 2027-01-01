@@ -42,6 +42,6 @@ Never commit `.env*`, `.dev.vars`, `*.tfstate*`, `*.tfvars`, `backend.hcl`, plan
 
 ## Roadmap
 
-The immediate priorities are a standardized memory organization (high priority) and a D1-backed full-text search index (`memory_search`). Better relevance ranking follows the text index. Semantic/vector retrieval and graph-based retrieval are stretch projects. See [PLAN.md](PLAN.md) for sequencing and rationale.
+The immediate priorities are standardized memory organization and **multi-file atomic proposals** (both high priority), followed by the D1-backed full-text search index (`memory_search`). Multi-file proposals will batch validated file creations/replacements into one commit and PR; deletion is out of scope. Better relevance ranking follows the text index. Semantic/vector retrieval and graph-based retrieval are stretch projects. See [PLAN.md](PLAN.md) for sequencing and rationale.
 
 This public repository documents the generic code, design, and roadmap only. Any specific deployment's state, enrolled clients, and operational details are private and are not tracked here.
