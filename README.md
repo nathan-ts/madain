@@ -5,6 +5,8 @@ Madain is a Cloudflare Workers-based MCP gateway for controlled access to a conf
 ## Start here
 
 - [Setup and deployment](docs/getting-started.md) — account setup, credentials, secret locations and deployment order.
+- [Connect a chat client](docs/client-setup.md) — Gemini, Claude, ChatGPT, Muse and generic remote MCP client setup.
+- [Authentication and onboarding](docs/auth-onboarding.md) — owner enrollment, credentials and OAuth flows.
 - [Architecture](docs/architecture.md) — system boundaries and request flow.
 - [Decision log](docs/decisions/README.md) — durable architectural decisions.
 - [Security model](docs/security-model.md) — identities, path authorization and threat boundaries.
