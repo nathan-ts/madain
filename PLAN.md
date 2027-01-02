@@ -120,9 +120,48 @@ The following is the prioritized memory-system roadmap, not a claim that these f
 1. **High priority — standardized memory organization.** Define a consistent folder taxonomy, document types, and lightweight metadata conventions for the canonical GitHub memory repository.
 2. **High priority — multi-file atomic proposals.** Extend `propose_memory_update` to accept a batch of file updates and create one Git tree, one commit, and one PR for the complete batch. Preserve backward compatibility with the existing single-file interface. Validate every path, authorization decision, and content item before any GitHub write; use deterministic batch idempotency and acquire/fence all affected per-path write locks safely. Update canonical revisions and search-index entries for every affected file only under the existing merge/revision safeguards. Add failure/retry recovery and tests for authorization, secrets, concurrency, idempotency, PR recovery, and indexing. **File deletion is explicitly out of scope** for this item; initially support only file creation and replacement.
 3. **Immediate — Stage 1: D1-backed full-text index and `memory_search`.** Add a D1 text index over GitHub-canonical Markdown and expose permission-filtered search. GitHub remains the source of truth; D1 stores searchable index data only. Search results must follow the same authorization filtering as reads and listings.
-3. **After Stage 1 — Stage 2: better relevance ranking.** Tune ranking after the baseline index is implemented and evaluated (e.g. term relevance, title/path/tag signals, recency as a tie-breaker).
-4. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
-5. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
+4. **After Stage 1 — Stage 2: better relevance ranking.** Tune ranking after the baseline index is implemented and evaluated (e.g. term relevance, title/path/tag signals, recency as a tie-breaker).
+5. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
+6. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
+
+#### H. Atomic multi-file proposals
+
+- [x] **Atomic multi-file proposals (single branch).** `propose_memory_update`
+      now accepts either the legacy single-file `path`+`content` or a `files`
+      batch. Every entry is validated (normalization, duplicate-after-normalization
+      rejection, per-path authorization, secret scanning, per-file and aggregate
+      size) before any GitHub write; a failure in one entry rejects the whole batch
+      with no partial writes. A successful batch creates exactly one Git tree, one
+      commit, one branch and one PR via the Git Data API. Per-path locks are
+      acquired in sorted order with ownership fencing; canonical revisions and
+      the search index are updated for every path before locks are released.
+      Idempotency is deterministic over agent + normalized sorted path/content
+      contents. See `test/batch-proposals.test.ts` and ADR-014 (below).
+- [x] PR-creation crash-window recovery: when a non-terminal record has no
+      persisted `pr_number`, the batch reconciles GitHub by exact durable
+      `proposal_id` before creating anything; it adopts the existing PR and
+      persists it, and fails closed on inconclusive results. A non-terminal
+      record with a persisted `pr_number` adopts it. A non-winner that waits
+      for locks and finds no PR creates only after the winner finishes,
+      preventing duplicate PRs under identical concurrent submissions.
+- [x] Lock handling: locks are acquired in sorted order with bounded waiting;
+      partial acquisition releases previously acquired locks; expiry allows
+      reacquisition; canonical-revision and index writes carry ownership
+      fencing.
+- [ ] Live D1/GitHub concurrency and crash-window integration verification for
+      batches — still outstanding (mocked tests only). No deletion support.
+
+### Known limitations (batch)
+
+- Failure after branch creation but before PR creation leaves a stray branch
+  and commit; the retry creates a new commit/PR (branch name is random and not
+  persisted, so it is not reused). This window is not fully recovered — no
+  GitHub-side branch/proposal reconciliation exists for it.
+- Failure after canonical-revision/index updates is best-effort and audited;
+  `reconcileIndex` repairs divergence, but there is no transactional rollback
+  across GitHub + D1.
+- All concurrency/recovery tests are mocked (in-memory D1 + fake GitHub); real
+  D1 and GitHub behavior under simultaneous requests is unverified.
 
 ### Additional outstanding work identified during roadmap reconciliation
 
