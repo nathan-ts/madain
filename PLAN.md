@@ -306,6 +306,9 @@ A roadmap item is complete only when its implementation (where applicable), test
   CLIs are type-checked via `typecheck:scripts` (`@types/node`).
 - Not tested: genuine Cloudflare D1 execution/export/restore (WSL1 limitation).
   SQLite results are proxy evidence only; recovery against D1 remains OPEN.
+- Shelved by owner 2027-01-02: the genuine Cloudflare D1 drill is deferred
+  for now (no database creation/cleanup authorized). The scaffolding and
+  SQLite proxy evidence remain; this item stays deferred until rescheduled.
 - OAuth/client lifecycle, Terraform state recovery, Worker secret rotation
   remain separate follow-ups.
 
