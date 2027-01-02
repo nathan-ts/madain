@@ -99,12 +99,6 @@ export function verifyRestore(db: DatabaseSync, cutoff: string): VerifyCheck[] {
     add(`migration:${name}`, migrationRows.includes(name));
   }
 
-  const count = (t: string) =>
-    tables.has(t)
-      ? (db.prepare(`SELECT COUNT(*) AS c FROM "${t}"`).get() as { c: number })
-          .c
-      : -1;
-
   if (tables.has("agents")) {
     const badAgents = (
       db
@@ -125,28 +119,6 @@ export function verifyRestore(db: DatabaseSync, cutoff: string): VerifyCheck[] {
     ).c;
     add("path_rules:valid", badRules === 0, `${badRules} invalid`);
   }
-
-  add("agents:preserved", count("agents") > 0, `${count("agents")} rows`);
-  add(
-    "path_rules:preserved",
-    count("path_rules") > 0,
-    `${count("path_rules")} rows`,
-  );
-  add(
-    "canonical_revisions:preserved",
-    count("canonical_revisions") > 0,
-    `${count("canonical_revisions")} rows`,
-  );
-  add(
-    "proposal_dedup:within-retention",
-    count("proposal_dedup") > 0,
-    `${count("proposal_dedup")} rows`,
-  );
-  add(
-    "audit_log:within-retention",
-    count("audit_log") > 0,
-    `${count("audit_log")} rows`,
-  );
 
   const expiredCount = (t: string, col: string) =>
     tables.has(t)
@@ -193,5 +165,60 @@ export function verifyRestore(db: DatabaseSync, cutoff: string): VerifyCheck[] {
     );
   }
 
+  return checks;
+}
+
+function tableRows(db: DatabaseSync, table: string): string[] {
+  const rows = db.prepare(`SELECT * FROM "${table}"`).all() as Record<
+    string,
+    unknown
+  >[];
+  return rows
+    .map((row) =>
+      JSON.stringify(
+        Object.keys(row)
+          .sort()
+          .map((key) => [key, row[key]]),
+      ),
+    )
+    .sort();
+}
+
+// Compare the restored target against the source after applying the documented
+// retention policy to the source. This asserts actual preservation (row sets),
+// not merely that some rows remain. Legitimately empty tables compare equal.
+export function verifyPair(
+  source: DatabaseSync,
+  target: DatabaseSync,
+  cutoff: string,
+): VerifyCheck[] {
+  applyRestorePolicy(source, cutoff);
+  const structural = verifyRestore(target, cutoff);
+  const sourceTables = tableNames(source);
+  const targetTables = tableNames(target);
+  const checks = [...structural];
+  for (const table of new Set([...sourceTables, ...targetTables])) {
+    if (!sourceTables.has(table) || !targetTables.has(table)) {
+      checks.push({
+        name: `rows:${table}`,
+        status: "FAIL",
+        detail: sourceTables.has(table)
+          ? "missing in target"
+          : "missing in source",
+      });
+      continue;
+    }
+    const expected = tableRows(source, table);
+    const actual = tableRows(target, table);
+    checks.push({
+      name: `rows:${table}`,
+      status:
+        expected.length === actual.length &&
+        expected.every((v, i) => v === actual[i])
+          ? "PASS"
+          : "FAIL",
+      detail: `${expected.length} vs ${actual.length} rows`,
+    });
+  }
   return checks;
 }

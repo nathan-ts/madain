@@ -241,14 +241,19 @@ success from SQL execution alone.
 Automated checks (`scripts/lib/restore-verify.ts`): integrity_check, foreign_key_check,
 required tables, all 15 migration names in `d1_migrations`, agents/path_rules/
 canonical_revisions/proposal_dedup/audit_log preservation, status/match_type
-validity, and retention/transient policy. `scripts/verify-restore-db.ts` only
-verifies; it does not prune. `scripts/d1-restore.sh` applies the retention
-policy to the disposable target via `wrangler d1 execute` (not a local copy)
-before re-exporting, so verification reflects the target. The policy prunes
+validity, and retention/transient policy. `scripts/verify-restore-db.ts` and
+`scripts/verify-restore-pair.ts` only verify; neither prunes.
+`scripts/d1-restore.sh` applies the retention policy to the disposable target
+via `wrangler d1 execute` (not a local copy), re-exports it, then runs
+`verify-restore-pair.ts` which compares the target against the source after
+applying the same policy to the source. This asserts actual preservation
+(per-table row sets), not merely that some rows remain; legitimately empty
+tables (e.g. fully pruned audit/proposal-dedup) are valid. The policy prunes
 expired `write_locks`, OAuth auth codes and tokens, and audit/proposal-dedup
 rows older than `D1_RESTORE_CUTOFF` (default 90 days; format
 `YYYY-MM-DDTHH:MM:SS.sssZ`). Search-index rows must have a canonical revision
-(otherwise a documented rebuild is required).
+(otherwise a documented rebuild is required). Both CLIs are covered by
+`typecheck:scripts` (`@types/node`).
 
 `test/d1-restore-integration.test.ts` exercises the real script sequence
 (guard -> execute backup -> apply policy -> export -> verify) against an

@@ -299,8 +299,11 @@ A roadmap item is complete only when its implementation (where applicable), test
   target-guard missing/malformed/non-allowlisted/account-mismatch cases,
   logging privacy, and a CLI/script integration test (guard -> execute -> apply
   retention to the target -> export -> verify) using an offline wrangler
-  stand-in. `verify-restore-db.ts` verifies only; `d1-restore.sh` applies the
-  policy to the disposable target before re-export/verification.
+  stand-in. `verify-restore-db.ts`/`verify-restore-pair.ts` verify only;
+  `d1-restore.sh` applies the policy to the disposable target before
+  re-export/verification. Pair verification compares target contents against
+  source-minus-policy per table (allowing legitimately empty tables). Both
+  CLIs are type-checked via `typecheck:scripts` (`@types/node`).
 - Not tested: genuine Cloudflare D1 execution/export/restore (WSL1 limitation).
   SQLite results are proxy evidence only; recovery against D1 remains OPEN.
 - OAuth/client lifecycle, Terraform state recovery, Worker secret rotation

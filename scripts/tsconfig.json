@@ -6,9 +6,13 @@
     "strict": true,
     "noEmit": true,
     "lib": ["ES2022"],
-    "types": [],
+    "types": ["node"],
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["./lib/**/*.ts", "./lib/**/*.d.ts"]
+  "include": [
+    "./lib/restore-verify.ts",
+    "./verify-restore-db.ts",
+    "./verify-restore-pair.ts"
+  ]
 }

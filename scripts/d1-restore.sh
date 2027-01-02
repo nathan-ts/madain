@@ -58,7 +58,7 @@ wrangler d1 execute "$D1_TARGET_ID" --file "$POLICY_SQL"
 echo "Restore + policy complete; running structural/data verification..."
 wrangler d1 export "$D1_TARGET_ID" --output "$EXPORT_SQL"
 
-if ! npx --no-install tsx scripts/verify-restore-db.ts "$EXPORT_SQL" "$CUTOFF"; then
+if ! npx --no-install tsx scripts/verify-restore-pair.ts "$BACKUP" "$EXPORT_SQL" "$CUTOFF"; then
   echo "ERROR: restore verification FAILED (not a verified recovery)" >&2
   exit 5
 fi

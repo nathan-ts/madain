@@ -370,3 +370,77 @@ describe("restore drill CLI integration (offline D1 stand-in, SQLite proxy)", ()
     expect(result.status).not.toBe(0);
   });
 });
+
+function pairRun(sourceFile: string, targetFile: string) {
+  return spawnSync(
+    "npx",
+    [
+      "--no-install",
+      "tsx",
+      join(ROOT, "scripts/verify-restore-pair.ts"),
+      sourceFile,
+      targetFile,
+      CUTOFF,
+    ],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${join(ROOT, "node_modules/.bin")}:${process.env.PATH}`,
+      },
+    },
+  );
+}
+
+function prunedCopy(source: DatabaseSync): DatabaseSync {
+  const db = newDb();
+  db.exec("PRAGMA foreign_keys = OFF;");
+  db.exec(dumpAll(source));
+  db.exec("PRAGMA foreign_keys = ON;");
+  applyRestorePolicy(db, CUTOFF);
+  return db;
+}
+
+describe("restore pair verification (source vs target after policy)", () => {
+  it("rejects a target that differs from source-minus-policy", () => {
+    const source = buildSource();
+    const sourceDump = join(dir, "pair_src.sql");
+    writeFileSync(sourceDump, dumpAll(source));
+
+    const target = prunedCopy(source);
+    target
+      .prepare(
+        "INSERT INTO audit_log (event_id,agent_id,action,outcome,created_at) VALUES (?,?,?,?,?)",
+      )
+      .run(
+        "audit-tamper",
+        "agent-a",
+        "memory_read",
+        "allow",
+        "2027-01-02T00:00:00Z",
+      );
+    const targetDump = join(dir, "pair_tgt_tamper.sql");
+    writeFileSync(targetDump, dumpAll(target));
+
+    expect(pairRun(sourceDump, targetDump).status).not.toBe(0);
+  });
+
+  it("passes when retention legitimately leaves tables empty", () => {
+    const sparse = buildSource();
+    sparse.prepare("DELETE FROM audit_log WHERE event_id='audit-new'").run();
+    sparse
+      .prepare("DELETE FROM proposal_dedup WHERE proposal_id='prop-new'")
+      .run();
+
+    const sourceDump = join(dir, "sparse_src.sql");
+    writeFileSync(sourceDump, dumpAll(sparse));
+    const target = prunedCopy(sparse);
+    expect(count(target, "SELECT COUNT(*) c FROM audit_log")).toBe(0);
+    expect(count(target, "SELECT COUNT(*) c FROM proposal_dedup")).toBe(0);
+
+    const targetDump = join(dir, "sparse_tgt.sql");
+    writeFileSync(targetDump, dumpAll(target));
+    expect(pairRun(sourceDump, targetDump).status).toBe(0);
+  });
+});
