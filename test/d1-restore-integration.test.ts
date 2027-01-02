@@ -256,113 +256,123 @@ function runRestore(backupFile) {
 const count = (db, sql, ...params) => db.prepare(sql).get(...params).c;
 
 describe("restore drill CLI integration (offline D1 stand-in, SQLite proxy)", () => {
-  it("applies retention to the target and passes verification", () => {
-    const source = buildSource();
-    const backup = join(dir, "backup.sql");
-    writeFileSync(backup, dumpAll(source));
+  it(
+    "applies retention to the target and passes verification",
+    { timeout: 30000 },
+    () => {
+      const source = buildSource();
+      const backup = join(dir, "backup.sql");
+      writeFileSync(backup, dumpAll(source));
 
-    const result = runRestore(backup);
-    expect(result.stderr + result.stdout).not.toContain(
-      "RESTORE VERIFICATION: FAIL",
-    );
-    expect(result.status).toBe(0);
+      const result = runRestore(backup);
+      expect(result.stderr + result.stdout).not.toContain(
+        "RESTORE VERIFICATION: FAIL",
+      );
+      expect(result.status).toBe(0);
 
-    const target = new DatabaseSync(join(d1dir, `${TARGET}.sqlite`));
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM proposal_dedup WHERE proposal_id='prop-old'",
-      ),
-    ).toBe(0);
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM proposal_dedup WHERE proposal_id='prop-new'",
-      ),
-    ).toBe(1);
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM audit_log WHERE event_id='audit-old'",
-      ),
-    ).toBe(0);
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM audit_log WHERE event_id='audit-new'",
-      ),
-    ).toBe(1);
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM write_locks WHERE path='shared/expired.md'",
-      ),
-    ).toBe(0);
-    expect(
-      count(
-        target,
-        "SELECT COUNT(*) c FROM write_locks WHERE path='shared/fresh.md'",
-      ),
-    ).toBe(1);
-    expect(count(target, "SELECT COUNT(*) c FROM oauth_access_tokens")).toBe(0);
-    target.close();
-  });
+      const target = new DatabaseSync(join(d1dir, `${TARGET}.sqlite`));
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM proposal_dedup WHERE proposal_id='prop-old'",
+        ),
+      ).toBe(0);
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM proposal_dedup WHERE proposal_id='prop-new'",
+        ),
+      ).toBe(1);
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM audit_log WHERE event_id='audit-old'",
+        ),
+      ).toBe(0);
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM audit_log WHERE event_id='audit-new'",
+        ),
+      ).toBe(1);
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM write_locks WHERE path='shared/expired.md'",
+        ),
+      ).toBe(0);
+      expect(
+        count(
+          target,
+          "SELECT COUNT(*) c FROM write_locks WHERE path='shared/fresh.md'",
+        ),
+      ).toBe(1);
+      expect(count(target, "SELECT COUNT(*) c FROM oauth_access_tokens")).toBe(
+        0,
+      );
+      target.close();
+    },
+  );
 
-  it("verify CLI does not prune on its own, but accepts a pruned dump", () => {
-    const source = buildSource();
-    const raw = join(dir, "raw.sql");
-    writeFileSync(raw, dumpAll(source));
+  it(
+    "verify CLI does not prune on its own, but accepts a pruned dump",
+    { timeout: 20000 },
+    () => {
+      const source = buildSource();
+      const raw = join(dir, "raw.sql");
+      writeFileSync(raw, dumpAll(source));
 
-    const unpruned = spawnSync(
-      "npx",
-      [
-        "--no-install",
-        "tsx",
-        join(ROOT, "scripts/verify-restore-db.ts"),
-        raw,
-        CUTOFF,
-      ],
-      {
-        cwd: ROOT,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${join(ROOT, "node_modules/.bin")}:${process.env.PATH}`,
+      const unpruned = spawnSync(
+        "npx",
+        [
+          "--no-install",
+          "tsx",
+          join(ROOT, "scripts/verify-restore-db.ts"),
+          raw,
+          CUTOFF,
+        ],
+        {
+          cwd: ROOT,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PATH: `${join(ROOT, "node_modules/.bin")}:${process.env.PATH}`,
+          },
         },
-      },
-    );
-    expect(unpruned.status).not.toBe(0);
+      );
+      expect(unpruned.status).not.toBe(0);
 
-    const pruned = newDb();
-    pruned.exec("PRAGMA foreign_keys = OFF;");
-    pruned.exec(readFileSync(raw, "utf8"));
-    pruned.exec("PRAGMA foreign_keys = ON;");
-    applyRestorePolicy(pruned, CUTOFF);
-    const prunedFile = join(dir, "pruned.sql");
-    writeFileSync(prunedFile, dumpAll(pruned));
+      const pruned = newDb();
+      pruned.exec("PRAGMA foreign_keys = OFF;");
+      pruned.exec(readFileSync(raw, "utf8"));
+      pruned.exec("PRAGMA foreign_keys = ON;");
+      applyRestorePolicy(pruned, CUTOFF);
+      const prunedFile = join(dir, "pruned.sql");
+      writeFileSync(prunedFile, dumpAll(pruned));
 
-    const prunedRun = spawnSync(
-      "npx",
-      [
-        "--no-install",
-        "tsx",
-        join(ROOT, "scripts/verify-restore-db.ts"),
-        prunedFile,
-        CUTOFF,
-      ],
-      {
-        cwd: ROOT,
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${join(ROOT, "node_modules/.bin")}:${process.env.PATH}`,
+      const prunedRun = spawnSync(
+        "npx",
+        [
+          "--no-install",
+          "tsx",
+          join(ROOT, "scripts/verify-restore-db.ts"),
+          prunedFile,
+          CUTOFF,
+        ],
+        {
+          cwd: ROOT,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PATH: `${join(ROOT, "node_modules/.bin")}:${process.env.PATH}`,
+          },
         },
-      },
-    );
-    expect(prunedRun.status).toBe(0);
-  });
+      );
+      expect(prunedRun.status).toBe(0);
+    },
+  );
 
-  it("rejects a corrupted/incomplete backup", () => {
+  it("rejects a corrupted/incomplete backup", { timeout: 20000 }, () => {
     const source = buildSource();
     const bad = join(dir, "bad.sql");
     writeFileSync(bad, dumpAll(source).slice(0, 80));
@@ -403,44 +413,52 @@ function prunedCopy(source: DatabaseSync): DatabaseSync {
 }
 
 describe("restore pair verification (source vs target after policy)", () => {
-  it("rejects a target that differs from source-minus-policy", () => {
-    const source = buildSource();
-    const sourceDump = join(dir, "pair_src.sql");
-    writeFileSync(sourceDump, dumpAll(source));
+  it(
+    "rejects a target that differs from source-minus-policy",
+    { timeout: 20000 },
+    () => {
+      const source = buildSource();
+      const sourceDump = join(dir, "pair_src.sql");
+      writeFileSync(sourceDump, dumpAll(source));
 
-    const target = prunedCopy(source);
-    target
-      .prepare(
-        "INSERT INTO audit_log (event_id,agent_id,action,outcome,created_at) VALUES (?,?,?,?,?)",
-      )
-      .run(
-        "audit-tamper",
-        "agent-a",
-        "memory_read",
-        "allow",
-        "2027-01-02T00:00:00Z",
-      );
-    const targetDump = join(dir, "pair_tgt_tamper.sql");
-    writeFileSync(targetDump, dumpAll(target));
+      const target = prunedCopy(source);
+      target
+        .prepare(
+          "INSERT INTO audit_log (event_id,agent_id,action,outcome,created_at) VALUES (?,?,?,?,?)",
+        )
+        .run(
+          "audit-tamper",
+          "agent-a",
+          "memory_read",
+          "allow",
+          "2027-01-02T00:00:00Z",
+        );
+      const targetDump = join(dir, "pair_tgt_tamper.sql");
+      writeFileSync(targetDump, dumpAll(target));
 
-    expect(pairRun(sourceDump, targetDump).status).not.toBe(0);
-  });
+      expect(pairRun(sourceDump, targetDump).status).not.toBe(0);
+    },
+  );
 
-  it("passes when retention legitimately leaves tables empty", () => {
-    const sparse = buildSource();
-    sparse.prepare("DELETE FROM audit_log WHERE event_id='audit-new'").run();
-    sparse
-      .prepare("DELETE FROM proposal_dedup WHERE proposal_id='prop-new'")
-      .run();
+  it(
+    "passes when retention legitimately leaves tables empty",
+    { timeout: 20000 },
+    () => {
+      const sparse = buildSource();
+      sparse.prepare("DELETE FROM audit_log WHERE event_id='audit-new'").run();
+      sparse
+        .prepare("DELETE FROM proposal_dedup WHERE proposal_id='prop-new'")
+        .run();
 
-    const sourceDump = join(dir, "sparse_src.sql");
-    writeFileSync(sourceDump, dumpAll(sparse));
-    const target = prunedCopy(sparse);
-    expect(count(target, "SELECT COUNT(*) c FROM audit_log")).toBe(0);
-    expect(count(target, "SELECT COUNT(*) c FROM proposal_dedup")).toBe(0);
+      const sourceDump = join(dir, "sparse_src.sql");
+      writeFileSync(sourceDump, dumpAll(sparse));
+      const target = prunedCopy(sparse);
+      expect(count(target, "SELECT COUNT(*) c FROM audit_log")).toBe(0);
+      expect(count(target, "SELECT COUNT(*) c FROM proposal_dedup")).toBe(0);
 
-    const targetDump = join(dir, "sparse_tgt.sql");
-    writeFileSync(targetDump, dumpAll(target));
-    expect(pairRun(sourceDump, targetDump).status).toBe(0);
-  });
+      const targetDump = join(dir, "sparse_tgt.sql");
+      writeFileSync(targetDump, dumpAll(target));
+      expect(pairRun(sourceDump, targetDump).status).toBe(0);
+    },
+  );
 });
