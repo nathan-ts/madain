@@ -116,14 +116,36 @@ their root automatically.
 
 ## What is next (immediate)
 
-The following is the prioritized memory-system roadmap, not a claim that these features already exist.
+This section was the original prioritized roadmap. Items 1–3 are implemented;
+the current priorities are the outstanding operational/deferred items and the
+verification gaps below.
 
-1. **High priority — standardized memory organization.** Define a consistent folder taxonomy, document types, and lightweight metadata conventions for the canonical GitHub memory repository.
-2. **High priority — multi-file atomic proposals.** Extend `propose_memory_update` to accept a batch of file updates and create one Git tree, one commit, and one PR for the complete batch. Preserve backward compatibility with the existing single-file interface. Validate every path, authorization decision, and content item before any GitHub write; use deterministic batch idempotency and acquire/fence all affected per-path write locks safely. Update canonical revisions and search-index entries for every affected file only under the existing merge/revision safeguards. Add failure/retry recovery and tests for authorization, secrets, concurrency, idempotency, PR recovery, and indexing. **File deletion is explicitly out of scope** for this item; initially support only file creation and replacement.
-3. **Immediate — Stage 1: D1-backed full-text index and `memory_search`.** Add a D1 text index over GitHub-canonical Markdown and expose permission-filtered search. GitHub remains the source of truth; D1 stores searchable index data only. Search results must follow the same authorization filtering as reads and listings.
-4. **After Stage 1 — Stage 2: better relevance ranking.** Tune ranking after the baseline index is implemented and evaluated (e.g. term relevance, title/path/tag signals, recency as a tie-breaker).
-5. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
-6. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
+1. **Implemented — standardized memory organization.** `docs/memory-organization.md`
+   defines the folder taxonomy, document types, and metadata conventions.
+2. **Implemented — multi-file atomic proposals.** `propose_memory_update`
+   accepts a `files` batch and creates one Git tree, one commit, one branch, and
+   one PR, with pre-write validation, deterministic idempotency, per-path
+   locks/fencing, canonical revision/search-index updates, and PR recovery.
+   File deletion remains out of scope. See PR #12 and
+   `test/batch-proposals.test.ts`.
+3. **Implemented — Stage 1 `memory_search`.** D1 `search_index` migrations
+   `0009`/`0010`/`0015`, revision-aware indexing, canonical-revision fencing,
+   and the permission-filtered `memory_search` tool are in place. See
+   `docs/memory-search.md` and `docs/benchmarks/search-scale.md`.
+4. **Next — pre-PR branch recovery (implemented, mocked).** Proposal branch
+   names are derived from `proposal_id`; retries reuse a valid branch or rebuild
+   and force-update an orphan branch when the default advanced, and fail closed
+   if the branch has an unrecovered PR. See the batch/single-file tests and the
+   updated known limitations. Live GitHub/D1 verification remains outstanding.
+5. **Deferred — operational follow-through.** Alerting/operator diagnostics,
+   OAuth/agent rotation and revocation drills, Terraform state backup/recovery,
+   Worker secret rotation, and genuine D1 backup/restore drills. D1 drills are
+   shelved pending a throwaway D1 config; live D1/GitHub concurrency
+   ("multirun") is deprioritized for the same reason.
+6. **Remaining technical gaps.** Full live verification of the write path,
+   reconciliation worker, and recovery guarantees under real D1/GitHub
+   concurrency; alerting for PRs left open after a failed direct merge; and
+   Stage 2 relevance tuning are not yet done.
 
 #### H. Atomic multi-file proposals
 
@@ -149,20 +171,34 @@ The following is the prioritized memory-system roadmap, not a claim that these f
       partial acquisition releases previously acquired locks; expiry allows
       reacquisition; canonical-revision and index writes carry ownership
       fencing.
-- [ ] Live D1/GitHub concurrency and crash-window integration verification for
-      batches — still outstanding (mocked tests only). No deletion support.
+- [x] Pre-PR branch recovery: proposal branch names are deterministic from
+      `proposal_id`. A retry with the same proposal reuses a valid branch
+      (matching base, tree, and commit metadata) or rebuilds and force-updates
+      an orphan branch when the default advanced, but fails closed if the
+      branch has any PR. Covered by `test/batch-proposals.test.ts` and
+      `test/propose-dedup.test.ts` with mocked GitHub.
+- [ ] **Multirun** — Live D1/GitHub concurrency and crash-window integration
+      verification for batches — **deprioritized**; still outstanding (mocked
+      tests only). No deletion support. Requires the throwaway D1 config
+      first: add a disposable D1 database ID to
+      `scripts/disposable-d1-allowlist.txt` (plus a matching account entry if
+      the entry uses one) and a scratch GitHub target/credentials. Production
+      D1/GitHub stays excluded; do not start until that config exists.
 
 ### Known limitations (batch)
 
-- Failure after branch creation but before PR creation leaves a stray branch
-  and commit; the retry creates a new commit/PR (branch name is random and not
-  persisted, so it is not reused). This window is not fully recovered — no
-  GitHub-side branch/proposal reconciliation exists for it.
+- Failure after branch creation but before PR creation is now mitigated: retries
+  reuse the deterministic proposal branch when it matches the current base and
+  content, or rebuild/force-update it when the default advanced and no PR
+  exists. If the branch has any PR, the proposal fails closed rather than
+  moving a live PR. This is verified only with mocked GitHub; a live GitHub
+  concurrency/recovery run is still outstanding (see Multirun).
 - Failure after canonical-revision/index updates is best-effort and audited;
   `reconcileIndex` repairs divergence, but there is no transactional rollback
   across GitHub + D1.
 - All concurrency/recovery tests are mocked (in-memory D1 + fake GitHub); real
-  D1 and GitHub behavior under simultaneous requests is unverified.
+  D1 and GitHub behavior under simultaneous requests is unverified. The live
+  "multirun" is deprioritized pending the throwaway D1 config.
 
 ### Additional outstanding work identified during roadmap reconciliation
 
@@ -179,17 +215,17 @@ The items below supplement the immediate roadmap. They are generic product and e
 
 **Verification status (live vs mocked vs deferred)**
 
-| Area                                                                | Evidence available now                                                                   | Status                                       |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Proposal validation, idempotency, recovery, retention               | `test/batch-proposals.test.ts`, `test/propose-dedup.test.ts`, `test/batch-locks.test.ts` | Complete (mocked/in-memory D1 + fake GitHub) |
-| Policy model and fixtures                                           | `test/path-policy-fixtures.test.ts`, `test/path-policy.test.ts`                          | Complete (unit)                              |
-| Search index and reconciliation                                     | `test/memory-search.test.ts`, `test/reconcile.test.ts` with node:sqlite                  | Complete (SQLite proxy)                      |
-| Scale benchmark                                                     | `scripts/bench-search.ts`, `docs/benchmarks/search-scale.md`                             | Complete (SQLite proxy); live D1 deferred    |
-| D1 backup/restore                                                   | SQLite proxy + CLI integration tests                                                     | Complete (proxy); live D1 shelved            |
-| Live GitHub API writes                                              | W5 private-deployment record                                                             | Claimed live; not reproducible here          |
-| Live PR merge end-to-end                                            | not recorded in this repo                                                                | Open                                         |
-| Live D1 concurrency/proposal verification                           | none                                                                                     | Deferred (no disposable D1/authorization)    |
-| Alerts, rotation/revocation drills, Terraform state backup/recovery | design/docs only                                                                         | Deferred                                     |
+| Area                                                                | Evidence available now                                                                   | Status                                                                         |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Proposal validation, idempotency, recovery, retention               | `test/batch-proposals.test.ts`, `test/propose-dedup.test.ts`, `test/batch-locks.test.ts` | Complete (mocked/in-memory D1 + fake GitHub)                                   |
+| Policy model and fixtures                                           | `test/path-policy-fixtures.test.ts`, `test/path-policy.test.ts`                          | Complete (unit)                                                                |
+| Search index and reconciliation                                     | `test/memory-search.test.ts`, `test/reconcile.test.ts` with node:sqlite                  | Complete (SQLite proxy)                                                        |
+| Scale benchmark                                                     | `scripts/bench-search.ts`, `docs/benchmarks/search-scale.md`                             | Complete (SQLite proxy); live D1 deferred                                      |
+| D1 backup/restore                                                   | SQLite proxy + CLI integration tests                                                     | Complete (proxy); live D1 shelved                                              |
+| Live GitHub API writes                                              | W5 private-deployment record                                                             | Claimed live; not reproducible here                                            |
+| Live PR merge end-to-end                                            | not recorded in this repo                                                                | Open                                                                           |
+| Live D1 concurrency/proposal verification ("multirun")              | none                                                                                     | Deferred/deprioritized (requires disposable D1 config + scratch GitHub target) |
+| Alerts, rotation/revocation drills, Terraform state backup/recovery | design/docs only                                                                         | Deferred                                                                       |
 
 #### B. Proposal-write reliability and lifecycle verification
 
