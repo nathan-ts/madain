@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Proxy-evidence restore verification for Madain D1 drills.
 // This logic runs against SQLite in tests and against an exported D1 dump in
 // the shell script. It is NOT Cloudflare D1 verification.
@@ -54,7 +53,9 @@ function tableNames(db: DatabaseSync): Set<string> {
 
 export function applyRestorePolicy(db: DatabaseSync, cutoff: string): void {
   db.exec("PRAGMA foreign_keys = ON;");
-  const del = (sql: string): void => db.prepare(sql).run(cutoff);
+  const del = (sql: string): void => {
+    db.prepare(sql).run(cutoff);
+  };
   del("DELETE FROM write_locks WHERE expires_at < ?");
   del("DELETE FROM oauth_auth_codes WHERE expires_at < ?");
   del("DELETE FROM oauth_access_tokens WHERE expires_at < ?");

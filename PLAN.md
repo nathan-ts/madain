@@ -294,10 +294,13 @@ A roadmap item is complete only when its implementation (where applicable), test
   (`scripts/lib/restore-verify.ts`, CLI `scripts/verify-restore-db.ts`),
   export/restore scripts, and hardened `logOperationalEvent` (event allowlist,
   scrubbing, safe error reasons, correlation IDs).
-- Tested (SQLite proxy evidence, 196 tests total): export/restore round trip,
-  transient/expired retention policy, corrupted/incomplete/invalid backup
-  rejection, target-guard missing/malformed/non-allowlisted/account-mismatch
-  cases, and logging privacy.
+- Tested (SQLite proxy evidence): export/restore round trip, transient/expired
+  retention policy, corrupted/incomplete/invalid backup rejection,
+  target-guard missing/malformed/non-allowlisted/account-mismatch cases,
+  logging privacy, and a CLI/script integration test (guard -> execute -> apply
+  retention to the target -> export -> verify) using an offline wrangler
+  stand-in. `verify-restore-db.ts` verifies only; `d1-restore.sh` applies the
+  policy to the disposable target before re-export/verification.
 - Not tested: genuine Cloudflare D1 execution/export/restore (WSL1 limitation).
   SQLite results are proxy evidence only; recovery against D1 remains OPEN.
 - OAuth/client lifecycle, Terraform state recovery, Worker secret rotation

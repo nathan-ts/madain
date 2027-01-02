@@ -241,11 +241,22 @@ success from SQL execution alone.
 Automated checks (`scripts/lib/restore-verify.ts`): integrity_check, foreign_key_check,
 required tables, all 15 migration names in `d1_migrations`, agents/path_rules/
 canonical_revisions/proposal_dedup/audit_log preservation, status/match_type
-validity, and retention/transient policy. The documented policy
-(`applyRestorePolicy`) prunes expired `write_locks`, OAuth auth codes and
-tokens, and audit/proposal-dedup rows older than the cutoff (default 90 days).
-Search-index rows must have a canonical revision (otherwise a documented rebuild
-is required).
+validity, and retention/transient policy. `scripts/verify-restore-db.ts` only
+verifies; it does not prune. `scripts/d1-restore.sh` applies the retention
+policy to the disposable target via `wrangler d1 execute` (not a local copy)
+before re-exporting, so verification reflects the target. The policy prunes
+expired `write_locks`, OAuth auth codes and tokens, and audit/proposal-dedup
+rows older than `D1_RESTORE_CUTOFF` (default 90 days; format
+`YYYY-MM-DDTHH:MM:SS.sssZ`). Search-index rows must have a canonical revision
+(otherwise a documented rebuild is required).
+
+`test/d1-restore-integration.test.ts` exercises the real script sequence
+(guard -> execute backup -> apply policy -> export -> verify) against an
+offline `wrangler` stand-in that maps D1 ids to SQLite files, and asserts the
+verify CLI alone does not prune. This is SQLite proxy evidence, not genuine D1.
+
+The disposable allowlist is an operational safeguard, not an adversarial
+security boundary; production D1 access must stay outside these scripts.
 
 Evidence status: round trip, corrupted/incomplete/invalid rejection, target
 guard, and logging privacy tests are SQLite proxy evidence only. Genuine D1
