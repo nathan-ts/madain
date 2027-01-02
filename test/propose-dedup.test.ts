@@ -897,6 +897,194 @@ describe("proposeMemoryUpdate idempotency and recovery", () => {
     });
     expect(result2.isError).not.toBe(true);
   });
+
+  it("reuses the deterministic branch when a pre-PR crash is retried", async () => {
+    let capturedProposalId = "";
+    let capturedBranch = "";
+    let prPosts = 0;
+
+    mockGithubRequest.mockImplementation(
+      async (_e: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({ object: { sha: "abc123" } });
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST") {
+          capturedBranch = (JSON.parse(options.body).ref as string).slice(
+            "refs/heads/".length,
+          );
+          return okResp({}, 201);
+        }
+        if (
+          path === `/repos/${repo}/git/ref/heads/${capturedBranch}` &&
+          (!options.method || options.method === "GET")
+        )
+          return okResp({ object: { sha: "commitshaOld" } });
+        if (
+          path === `/repos/${repo}/git/commits/commitshaOld` &&
+          (!options.method || options.method === "GET")
+        )
+          return okResp({
+            tree: { sha: "treesha" },
+            parents: [{ sha: "abc123" }],
+            message:
+              "Propose: Notes\n\nProposal-ID: " + capturedProposalId + "\n",
+          });
+        if (
+          path ===
+          `/repos/${repo}/contents/agent-a/notes.md?ref=${encodeURIComponent(
+            capturedBranch,
+          )}`
+        )
+          return okResp({ content: btoa("hello world") });
+        if (
+          path.startsWith(`/repos/${repo}/contents/agent-a/notes.md`) &&
+          options.method === "PUT"
+        ) {
+          const message = JSON.parse(options.body).message as string;
+          const match = message.match(/Proposal-ID: (\S+)/);
+          if (match) capturedProposalId = match[1];
+          return okResp({ commit: { sha: "commitshaOld" } });
+        }
+        if (path.startsWith(`/repos/${repo}/pulls?state=`)) return okResp([]);
+        if (path === `/repos/${repo}/pulls` && options.method === "POST") {
+          prPosts++;
+          if (prPosts === 1) return okResp({}, 500);
+          return okResp(
+            { number: 6, html_url: `https://github.com/${repo}/pull/6` },
+            201,
+          );
+        }
+        if (path.startsWith(`/repos/${repo}/pulls/6`))
+          return okResp({ head: { sha: "commitshaOld" } });
+        if (path.startsWith(`/repos/${repo}/pulls/6/merge`))
+          return okResp({ merged: true });
+        return okResp({}, 404);
+      },
+    );
+
+    const firstDb = makeDb({ claimChanges: 1, existing: null });
+    const first = await proposeMemoryUpdate(makeEnv(firstDb), agent, params);
+    expect(first.isError).toBe(true);
+    expect(capturedProposalId).toMatch(/^prop_/);
+    expect(capturedBranch).toBe("agent-memory/proposal-" + capturedProposalId);
+
+    const secondDb = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: capturedProposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    const second = await proposeMemoryUpdate(makeEnv(secondDb), agent, params);
+    expect(second.isError).not.toBe(true);
+    const out = JSON.parse((second.content![0] as any).text);
+    expect(out.proposal_id).toBe(capturedProposalId);
+    expect(out.pr_number).toBe(6);
+    expect(out.commit_sha).toBe("commitshaOld");
+  });
+
+  it("rebuilds and force-updates the deterministic branch when the default advanced", async () => {
+    let capturedProposalId = "";
+    let capturedBranch = "";
+    let retrying = false;
+    let prPosts = 0;
+    let patches = 0;
+
+    mockGithubRequest.mockImplementation(
+      async (_e: any, path: string, options: any = {}) => {
+        if (path === `/repos/${repo}`)
+          return okResp({ default_branch: "main" });
+        if (path === `/repos/${repo}/git/ref/heads/main`)
+          return okResp({
+            object: { sha: retrying ? "def456" : "abc123" },
+          });
+        if (path === `/repos/${repo}/git/refs` && options.method === "POST") {
+          capturedBranch = (JSON.parse(options.body).ref as string).slice(
+            "refs/heads/".length,
+          );
+          return okResp({}, 201);
+        }
+        if (
+          path === `/repos/${repo}/git/ref/heads/${capturedBranch}` &&
+          (!options.method || options.method === "GET")
+        )
+          return okResp({ object: { sha: "commitshaOld" } });
+        if (
+          path === `/repos/${repo}/git/commits/commitshaOld` &&
+          (!options.method || options.method === "GET")
+        )
+          return okResp({
+            tree: { sha: "treesha" },
+            parents: [{ sha: "abc123" }],
+            message:
+              "Propose: Notes\n\nProposal-ID: " + capturedProposalId + "\n",
+          });
+        if (
+          path === `/repos/${repo}/git/refs/heads/${capturedBranch}` &&
+          options.method === "PATCH"
+        ) {
+          patches++;
+          return okResp({}, 200);
+        }
+        if (
+          path.startsWith(`/repos/${repo}/contents/agent-a/notes.md`) &&
+          options.method === "PUT"
+        ) {
+          const message = JSON.parse(options.body).message as string;
+          const match = message.match(/Proposal-ID: (\S+)/);
+          if (match) capturedProposalId = match[1];
+          return okResp({
+            commit: { sha: retrying ? "commitshaNew" : "commitshaOld" },
+          });
+        }
+        if (path.startsWith(`/repos/${repo}/pulls?state=`)) return okResp([]);
+        if (path === `/repos/${repo}/pulls` && options.method === "POST") {
+          prPosts++;
+          if (prPosts === 1) return okResp({}, 500);
+          return okResp(
+            { number: 6, html_url: `https://github.com/${repo}/pull/6` },
+            201,
+          );
+        }
+        if (path.startsWith(`/repos/${repo}/pulls/6`))
+          return okResp({ head: { sha: "commitshaNew" } });
+        if (path.startsWith(`/repos/${repo}/pulls/6/merge`))
+          return okResp({ merged: true });
+        return okResp({}, 404);
+      },
+    );
+
+    const firstDb = makeDb({ claimChanges: 1, existing: null });
+    const first = await proposeMemoryUpdate(makeEnv(firstDb), agent, params);
+    expect(first.isError).toBe(true);
+    expect(capturedProposalId).toMatch(/^prop_/);
+    expect(capturedBranch).toBe("agent-memory/proposal-" + capturedProposalId);
+
+    retrying = true;
+    const secondDb = makeDb({
+      claimChanges: 0,
+      existing: {
+        proposal_id: capturedProposalId,
+        state: "pending",
+        pr_number: null,
+        pr_url: null,
+        authorization_rule_ids_json: '["rule-root"]',
+        github_commit_sha: null,
+      },
+    });
+    const second = await proposeMemoryUpdate(makeEnv(secondDb), agent, params);
+    expect(second.isError).not.toBe(true);
+    const out = JSON.parse((second.content![0] as any).text);
+    expect(out.proposal_id).toBe(capturedProposalId);
+    expect(out.pr_number).toBe(6);
+    expect(out.commit_sha).toBe("commitshaNew");
+    expect(patches).toBe(1);
+  });
 });
 
 describe("retention cleanup boundaries", () => {

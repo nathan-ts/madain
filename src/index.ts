@@ -443,6 +443,344 @@ async function findExistingPrByProposalId(
   return { kind: "not_found" };
 }
 
+const PROPOSAL_BRANCH_PREFIX = "agent-memory/proposal-";
+
+function proposalBranchName(proposalId: string): string {
+  return PROPOSAL_BRANCH_PREFIX + proposalId;
+}
+
+interface CommitHead {
+  sha: string;
+  tree: string;
+  parent: string;
+  message: string;
+}
+
+type BranchLookup =
+  | { kind: "absent" }
+  | { kind: "head"; head: CommitHead }
+  | { kind: "inconclusive"; reason: string };
+
+async function getCommitHead(
+  env: Env,
+  repo: string,
+  sha: string,
+): Promise<CommitHead | null> {
+  const resp = await githubRequest(env, `/repos/${repo}/git/commits/${sha}`);
+  if (!resp.ok) return null;
+  const commit = (await resp.json()) as {
+    tree?: { sha?: string };
+    parents?: { sha?: string }[];
+    message?: string;
+  };
+  if (!commit.tree?.sha || !commit.parents?.[0]?.sha) return null;
+  return {
+    sha,
+    tree: commit.tree.sha,
+    parent: commit.parents[0].sha,
+    message: commit.message ?? "",
+  };
+}
+
+async function getBranchHead(
+  env: Env,
+  repo: string,
+  branch: string,
+): Promise<BranchLookup> {
+  const refResp = await githubRequest(
+    env,
+    `/repos/${repo}/git/ref/heads/${branch}`,
+  );
+  if (refResp.status === 404) return { kind: "absent" };
+  if (!refResp.ok)
+    return {
+      kind: "inconclusive",
+      reason: "BRANCH_REF_FAILED_" + refResp.status,
+    };
+  const refData = (await refResp.json()) as { object?: { sha?: string } };
+  const sha = refData.object?.sha;
+  if (!sha) return { kind: "inconclusive", reason: "BRANCH_REF_SHA_MISSING" };
+  const head = await getCommitHead(env, repo, sha);
+  if (!head)
+    return { kind: "inconclusive", reason: "BRANCH_HEAD_COMMIT_INCONCLUSIVE" };
+  return { kind: "head", head };
+}
+
+type PullsByHeadResult =
+  | {
+      kind: "found";
+      prs: Array<{ number: number; html_url: string; body?: string | null }>;
+    }
+  | { kind: "inconclusive"; reason: string };
+
+async function findPullsByHead(
+  env: Env,
+  repo: string,
+  head: string,
+): Promise<PullsByHeadResult> {
+  const found: Array<{
+    number: number;
+    html_url: string;
+    body?: string | null;
+  }> = [];
+  for (const state of ["open", "closed"]) {
+    let page = 1;
+    while (page <= PR_RECONCILIATION_MAX_PAGES) {
+      const resp = await githubRequest(
+        env,
+        `/repos/${repo}/pulls?state=${state}&per_page=${PR_RECONCILIATION_PER_PAGE}&page=${page}`,
+      );
+      if (!resp.ok)
+        return {
+          kind: "inconclusive",
+          reason: "GITHUB_HTTP_" + resp.status,
+        };
+      let prs: Array<{
+        number: number;
+        html_url?: string;
+        body?: string | null;
+        head?: { ref?: string };
+      }>;
+      try {
+        const parsed = await resp.json();
+        if (!Array.isArray(parsed))
+          return { kind: "inconclusive", reason: "MALFORMED_RESPONSE" };
+        prs = parsed as typeof prs;
+      } catch {
+        return { kind: "inconclusive", reason: "MALFORMED_JSON" };
+      }
+      if (prs.length === 0) break;
+      for (const pr of prs) {
+        if (pr?.head?.ref === head && typeof pr.number === "number") {
+          if (typeof pr.html_url !== "string" || pr.html_url === "")
+            return { kind: "inconclusive", reason: "MALFORMED_PR_ENTRY" };
+          found.push({
+            number: pr.number,
+            html_url: pr.html_url,
+            body: pr.body ?? null,
+          });
+        }
+      }
+      if (prs.length < PR_RECONCILIATION_PER_PAGE) break;
+      page += 1;
+      if (page > PR_RECONCILIATION_MAX_PAGES) {
+        return { kind: "inconclusive", reason: "PAGINATION_LIMIT_EXCEEDED" };
+      }
+    }
+  }
+  return { kind: "found", prs: found };
+}
+
+function prMatchesProposal(
+  pr: { body?: string | null } | undefined,
+  proposalId: string,
+): boolean {
+  if (!pr) return false;
+  const extracted = extractProposalIdFromPrBody(pr.body);
+  return extracted.kind === "string" && extracted.id === proposalId;
+}
+
+function base64Utf8ToText(b64: string): string {
+  return decodeURIComponent(escape(atob(b64.replace(/\s/g, ""))));
+}
+
+type SingleFileBranchResolution =
+  | { kind: "reuse"; commitSha: string }
+  | { kind: "prepare" }
+  | { kind: "inconclusive"; reason: string };
+
+async function resolveSingleFileBranch(
+  env: Env,
+  repo: string,
+  branch: string,
+  proposalId: string,
+  latestCommitSha: string,
+  canonical: string,
+  content: string,
+): Promise<SingleFileBranchResolution> {
+  const lookup = await getBranchHead(env, repo, branch);
+  if (lookup.kind === "inconclusive") return lookup;
+
+  if (lookup.kind === "head") {
+    const head = lookup.head;
+    let reusable =
+      head.parent === latestCommitSha &&
+      head.message.includes(`Proposal-ID: ${proposalId}`);
+    if (reusable) {
+      const fileResp = await githubRequest(
+        env,
+        `/repos/${repo}/contents/` +
+          canonical.split("/").map(encodeURIComponent).join("/") +
+          `?ref=${encodeURIComponent(branch)}`,
+      );
+      if (fileResp.ok) {
+        const data = (await fileResp.json()) as { content?: string };
+        reusable =
+          typeof data.content === "string" &&
+          base64Utf8ToText(data.content) === content;
+      } else {
+        reusable = false;
+      }
+    }
+    if (reusable) {
+      const prs = await findPullsByHead(env, repo, branch);
+      if (prs.kind === "inconclusive") return prs;
+      if (prs.prs.length > 0)
+        return { kind: "inconclusive", reason: "BRANCH_HAS_PR" };
+      return { kind: "reuse", commitSha: head.sha };
+    }
+
+    const prs = await findPullsByHead(env, repo, branch);
+    if (prs.kind === "inconclusive") return prs;
+    if (prs.prs.some((pr) => prMatchesProposal(pr, proposalId)))
+      return { kind: "inconclusive", reason: "BRANCH_HAS_MATCHING_PR" };
+    if (prs.prs.length > 0)
+      return { kind: "inconclusive", reason: "BRANCH_HAS_PR" };
+
+    const reset = await githubRequest(
+      env,
+      `/repos/${repo}/git/refs/heads/${branch}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ sha: latestCommitSha, force: true }),
+      },
+    );
+    if (!reset.ok)
+      return {
+        kind: "inconclusive",
+        reason: "BRANCH_RESET_FAILED_" + reset.status,
+      };
+    return { kind: "prepare" };
+  }
+
+  const create = await githubRequest(env, `/repos/${repo}/git/refs`, {
+    method: "POST",
+    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: latestCommitSha }),
+  });
+  if (!create.ok)
+    return {
+      kind: "inconclusive",
+      reason: "BRANCH_CREATE_FAILED_" + create.status,
+    };
+  return { kind: "prepare" };
+}
+
+interface BatchBranchResolution {
+  commitSha: string;
+  rebuilt: boolean;
+}
+
+async function resolveBatchBranch(
+  env: Env,
+  repo: string,
+  branch: string,
+  proposalId: string,
+  latestCommitSha: string,
+  baseTreeSha: string,
+  entries: Array<{ path: string; mode: string; type: string; content: string }>,
+  commitMessage: string,
+): Promise<
+  | { kind: "ready"; commitSha: string; rebuilt: boolean }
+  | { kind: "inconclusive"; reason: string }
+> {
+  const treeResp = await githubRequest(env, `/repos/${repo}/git/trees`, {
+    method: "POST",
+    body: JSON.stringify({ base_tree: baseTreeSha, tree: entries }),
+  });
+  if (!treeResp.ok)
+    return {
+      kind: "inconclusive",
+      reason: "TREE_CREATE_FAILED_" + treeResp.status,
+    };
+  const treeData = (await treeResp.json()) as { sha?: string };
+  if (!treeData.sha)
+    return { kind: "inconclusive", reason: "TREE_SHA_MISSING" };
+  const treeSha = treeData.sha;
+
+  const lookup = await getBranchHead(env, repo, branch);
+  if (lookup.kind === "inconclusive") return lookup;
+
+  if (lookup.kind === "head") {
+    const head = lookup.head;
+    const reusable =
+      head.parent === latestCommitSha &&
+      head.tree === treeSha &&
+      head.message.includes(`Proposal-ID: ${proposalId}`);
+    if (reusable) {
+      const prs = await findPullsByHead(env, repo, branch);
+      if (prs.kind === "inconclusive") return prs;
+      if (prs.prs.length > 0)
+        return { kind: "inconclusive", reason: "BRANCH_HAS_PR" };
+      return { kind: "ready", commitSha: head.sha, rebuilt: false };
+    }
+
+    const prs = await findPullsByHead(env, repo, branch);
+    if (prs.kind === "inconclusive") return prs;
+    if (prs.prs.some((pr) => prMatchesProposal(pr, proposalId)))
+      return { kind: "inconclusive", reason: "BRANCH_HAS_MATCHING_PR" };
+    if (prs.prs.length > 0)
+      return { kind: "inconclusive", reason: "BRANCH_HAS_PR" };
+
+    const commitResp = await githubRequest(env, `/repos/${repo}/git/commits`, {
+      method: "POST",
+      body: JSON.stringify({
+        message: commitMessage,
+        tree: treeSha,
+        parents: [latestCommitSha],
+      }),
+    });
+    if (!commitResp.ok)
+      return {
+        kind: "inconclusive",
+        reason: "COMMIT_CREATE_FAILED_" + commitResp.status,
+      };
+    const commitData = (await commitResp.json()) as { sha?: string };
+    if (!commitData.sha)
+      return { kind: "inconclusive", reason: "COMMIT_SHA_MISSING" };
+    const update = await githubRequest(
+      env,
+      `/repos/${repo}/git/refs/heads/${branch}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ sha: commitData.sha, force: true }),
+      },
+    );
+    if (!update.ok)
+      return {
+        kind: "inconclusive",
+        reason: "BRANCH_UPDATE_FAILED_" + update.status,
+      };
+    return { kind: "ready", commitSha: commitData.sha, rebuilt: true };
+  }
+
+  const commitResp = await githubRequest(env, `/repos/${repo}/git/commits`, {
+    method: "POST",
+    body: JSON.stringify({
+      message: commitMessage,
+      tree: treeSha,
+      parents: [latestCommitSha],
+    }),
+  });
+  if (!commitResp.ok)
+    return {
+      kind: "inconclusive",
+      reason: "COMMIT_CREATE_FAILED_" + commitResp.status,
+    };
+  const commitData = (await commitResp.json()) as { sha?: string };
+  if (!commitData.sha)
+    return { kind: "inconclusive", reason: "COMMIT_SHA_MISSING" };
+  const create = await githubRequest(env, `/repos/${repo}/git/refs`, {
+    method: "POST",
+    body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: commitData.sha }),
+  });
+  if (!create.ok)
+    return {
+      kind: "inconclusive",
+      reason: "BRANCH_CREATE_FAILED_" + create.status,
+    };
+  return { kind: "ready", commitSha: commitData.sha, rebuilt: false };
+}
+
 export async function proposeMemoryUpdate(
   env: Env,
   agent: Agent,
@@ -802,97 +1140,122 @@ export async function proposeMemoryUpdate(
           };
         }
 
-        const newBranch = `agent-memory/proposal-${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-        const createRefBody = JSON.stringify({
-          ref: "refs/heads/" + newBranch,
-          sha: latestCommitSha,
-        });
-        const createRefResponse = await githubRequest(
+        const newBranch = proposalBranchName(effectiveProposalId);
+        const branchResolution = await resolveSingleFileBranch(
           env,
-          "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
-          { method: "POST", body: createRefBody },
+          env.GITHUB_REPOSITORY,
+          newBranch,
+          effectiveProposalId,
+          latestCommitSha,
+          canonical,
+          content,
         );
-        if (!createRefResponse.ok) {
-          const errorText = await createRefResponse.text();
+        if (branchResolution.kind === "inconclusive") {
           await audit(
             env,
             agent.agent_id,
             "write",
             canonical,
             "error",
-            "CREATE_BRANCH_FAILED",
+            "BRANCH_RECOVERY_INCONCLUSIVE",
           );
           return {
             isError: true,
-            content: [{ type: "text", text: "Failed to create branch." }],
+            content: [
+              {
+                type: "text",
+                text:
+                  "Proposal branch recovery was inconclusive (" +
+                  branchResolution.reason +
+                  "); retry later. No new PR was created.",
+              },
+            ],
           };
         }
 
-        const contentB64 = btoa(unescape(encodeURIComponent(content)));
-        const putBody: Record<string, unknown> = {
-          message:
-            "Propose: " +
-            title.replace(/[\r\n]+/g, " ") +
-            "\n\nAgent: " +
-            agent.agent_id +
-            "\nRoot: " +
-            agent.root_path +
-            "\nPath: " +
-            canonical +
-            "\nBase-SHA: " +
-            (baseSha ?? "new-file") +
-            "\nAuthorization-Rule-IDs: " +
-            JSON.stringify(authorization.matchedRuleIds) +
-            "\nProposal-ID: " +
-            effectiveProposalId +
-            "\nSubmitted-At: " +
-            now,
-          content: contentB64,
-          branch: newBranch,
-        };
-        const fileResponse = await githubRequest(
-          env,
-          "/repos/" +
-            env.GITHUB_REPOSITORY +
-            "/contents/" +
-            canonical.split("/").map(encodeURIComponent).join("/"),
-          { method: "GET" },
-        );
-        let currentFileSha: string | null = null;
-        if (fileResponse.ok) {
-          const fileData = (await fileResponse.json()) as { sha?: string };
-          currentFileSha = fileData.sha ?? null;
-        }
-        if (currentFileSha) {
-          putBody["sha"] = currentFileSha;
-        }
-        const putResponse = await githubRequest(
-          env,
-          "/repos/" +
-            env.GITHUB_REPOSITORY +
-            "/contents/" +
-            canonical.split("/").map(encodeURIComponent).join("/"),
-          { method: "PUT", body: JSON.stringify(putBody) },
-        );
-        if (!putResponse.ok) {
-          const errorText = await putResponse.text();
-          await audit(
-            env,
-            agent.agent_id,
-            "write",
-            canonical,
-            "error",
-            "WRITE_FILE_FAILED",
-          );
-          return {
-            isError: true,
-            content: [{ type: "text", text: "Failed to write file." }],
+        if (branchResolution.kind === "reuse") {
+          commitSha = branchResolution.commitSha;
+        } else {
+          const contentB64 = btoa(unescape(encodeURIComponent(content)));
+          const putBody: Record<string, unknown> = {
+            message:
+              "Propose: " +
+              title.replace(/[\r\n]+/g, " ") +
+              "\n\nAgent: " +
+              agent.agent_id +
+              "\nRoot: " +
+              agent.root_path +
+              "\nPath: " +
+              canonical +
+              "\nBase-SHA: " +
+              (baseSha ?? "new-file") +
+              "\nAuthorization-Rule-IDs: " +
+              JSON.stringify(authorization.matchedRuleIds) +
+              "\nProposal-ID: " +
+              effectiveProposalId +
+              "\nSubmitted-At: " +
+              now,
+            content: contentB64,
+            branch: newBranch,
           };
+          const fileResponse = await githubRequest(
+            env,
+            "/repos/" +
+              env.GITHUB_REPOSITORY +
+              "/contents/" +
+              canonical.split("/").map(encodeURIComponent).join("/"),
+            { method: "GET" },
+          );
+          let currentFileSha: string | null = null;
+          if (fileResponse.ok) {
+            const fileData = (await fileResponse.json()) as { sha?: string };
+            currentFileSha = fileData.sha ?? null;
+          }
+          if (currentFileSha) {
+            putBody["sha"] = currentFileSha;
+          }
+          const putResponse = await githubRequest(
+            env,
+            "/repos/" +
+              env.GITHUB_REPOSITORY +
+              "/contents/" +
+              canonical.split("/").map(encodeURIComponent).join("/"),
+            { method: "PUT", body: JSON.stringify(putBody) },
+          );
+          if (!putResponse.ok) {
+            const errorText = await putResponse.text();
+            await audit(
+              env,
+              agent.agent_id,
+              "write",
+              canonical,
+              "error",
+              "WRITE_FILE_FAILED",
+            );
+            return {
+              isError: true,
+              content: [{ type: "text", text: "Failed to write file." }],
+            };
+          }
+          const putData = (await putResponse.json()) as {
+            commit?: { sha?: string };
+          };
+          commitSha = putData.commit?.sha ?? null;
+          if (!commitSha) {
+            await audit(
+              env,
+              agent.agent_id,
+              "write",
+              canonical,
+              "error",
+              "COMMIT_SHA_MISSING",
+            );
+            return {
+              isError: true,
+              content: [{ type: "text", text: "Failed to get commit SHA." }],
+            };
+          }
         }
-        const putData = (await putResponse.json()) as {
-          commit?: { sha?: string };
-        };
-        commitSha = putData.commit?.sha ?? null;
 
         const prBody = JSON.stringify({
           title: title,
@@ -1530,102 +1893,70 @@ export async function proposeMemoryUpdateBatch(
         };
       }
 
-      // Create one tree containing all files.
+      // Build one tree and resolve/create the deterministic proposal branch.
+      // The branch name is derived from proposal_id, so a retry after a
+      // pre-PR crash reuses the existing branch instead of creating a second
+      // one. A valid branch (same base, same tree, matching proposal ID) is
+      // reused; a stale branch with no PR is rebuilt and force-updated; a
+      // branch with any PR fails closed rather than risk moving a live PR.
       const treeEntries = normalized.map((n) => ({
         path: n.path,
         mode: "100644",
         type: "blob",
         content: n.content,
       }));
-      const treeResp = await githubRequest(
+      const commitMessage =
+        "Propose batch: " +
+        title.replace(/[\r\n]+/g, " ") +
+        "\n\nAgent: " +
+        agent.agent_id +
+        "\nAgent-Root: " +
+        agent.root_path +
+        "\nPaths: " +
+        normalized.map((n) => n.path).join(", ") +
+        "\nAuthorization-Rule-IDs: " +
+        JSON.stringify(normalized.map((n) => n.rules)) +
+        "\nBase-Commit: " +
+        latestCommitSha +
+        "\nBase-Tree: " +
+        baseTreeSha +
+        "\nProposal-ID: " +
+        effectiveProposalId;
+      const branch = "agent-memory/proposal-" + effectiveProposalId;
+      const branchResolution = await resolveBatchBranch(
         env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/git/trees",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            base_tree: baseTreeSha,
-            tree: treeEntries,
-          }),
-        },
+        env.GITHUB_REPOSITORY,
+        branch,
+        effectiveProposalId,
+        latestCommitSha,
+        baseTreeSha,
+        treeEntries,
+        commitMessage,
       );
-      if (!treeResp.ok) {
+      if (branchResolution.kind === "inconclusive") {
+        await audit(
+          env,
+          agent.agent_id,
+          "write",
+          normalized.map((n) => n.path).join(","),
+          "error",
+          "BRANCH_RECOVERY_INCONCLUSIVE",
+        );
         return {
           isError: true,
-          content: [{ type: "text", text: "Failed to create tree." }],
+          content: [
+            {
+              type: "text",
+              text:
+                "Proposal branch recovery was inconclusive (" +
+                branchResolution.reason +
+                "); retry later. No new PR was created.",
+            },
+          ],
         };
       }
-      const treeData = (await treeResp.json()) as { sha?: string };
-      const treeSha = treeData.sha;
-      if (!treeSha)
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to get tree SHA." }],
-        };
-
-      // Create one commit.
-      const commitResp = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/git/commits",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            message:
-              "Propose batch: " +
-              title.replace(/[\r\n]+/g, " ") +
-              "\n\nAgent: " +
-              agent.agent_id +
-              "\nAgent-Root: " +
-              agent.root_path +
-              "\nPaths: " +
-              normalized.map((n) => n.path).join(", ") +
-              "\nAuthorization-Rule-IDs: " +
-              JSON.stringify(normalized.map((n) => n.rules)) +
-              "\nBase-Commit: " +
-              latestCommitSha +
-              "\nBase-Tree: " +
-              baseTreeSha +
-              "\nProposal-ID: " +
-              effectiveProposalId,
-            tree: treeSha,
-            parents: [latestCommitSha],
-          }),
-        },
-      );
-      if (!commitResp.ok) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to create commit." }],
-        };
-      }
-      const commitData = (await commitResp.json()) as { sha?: string };
-      commitSha = commitData.sha ?? "";
-      if (!commitSha)
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to get commit SHA." }],
-        };
-
-      // Create one branch.
-      const newBranch =
-        "agent-memory/proposal-" +
-        crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-      const createRefResp = await githubRequest(
-        env,
-        "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            ref: "refs/heads/" + newBranch,
-            sha: commitSha,
-          }),
-        },
-      );
-      if (!createRefResp.ok) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Failed to create branch." }],
-        };
-      }
+      commitSha = branchResolution.commitSha;
+      const newBranch = branch;
 
       // Create one PR.
       const prBody = JSON.stringify({
