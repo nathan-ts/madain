@@ -10,6 +10,36 @@ The Cloudflare Worker handles all proposal validation directly via GitHub REST A
 
 An accepted `propose_memory_update` creates a branch, writes the file, opens a PR, and merges it directly (PUT /pulls/{number}/merge), all in the Worker. The D1 proposal record ends in state `dispatched`, which means processing is complete. The state is not updated on merge, and a failed merge leaves the PR open with the state still `dispatched`. When investigating a write, check the PR linked from the proposal record (`pr_url`) rather than expecting a `merged` state. A proposal stuck in `pending` means the GitHub calls did not finish; check the audit log for the failure code. Full definitions are in [Architecture](architecture.md#proposal-states).
 
+### Proposal reliability evidence
+
+The write path implements database-backed idempotency, pending/failed recovery,
+GitHub-side PR reconciliation, deterministic branch reuse/rebuild, and bounded
+retention. The authoritative record is ADR-018; the key properties are:
+
+- `proposal_dedup.idempotency_key` is UNIQUE. Creation uses `INSERT OR IGNORE`;
+  a losing concurrent submission reads the existing record rather than creating
+  a second proposal or PR.
+- A `pending`/`failed` record with no `pr_number` retries under the same
+  `proposal_id`; a record with a persisted PR number adopts that PR.
+- Before PR creation, a retry reconciles GitHub by `proposal_id` (PR body or the
+  deterministic branch). A branch with any PR fails closed; an orphan branch
+  with no PR is reused or rebuilt/force-updated when the default advanced.
+- `dispatched` means the Worker finished processing, not that GitHub confirmed
+  a merge. Check `pr_url` on GitHub for merge certainty.
+- `audit_log` and compact `proposal_dedup` entries are retained 90 days with
+  bounded cleanup (1,000 rows per batch, 10 batches per scheduled run). GitHub
+  PR bodies/commit messages are the durable archive. After compact-entry
+  expiry, a retry can create a new PR for the same content.
+
+Evidence: `test/propose-dedup.test.ts` (dedup under contention, pending/failed
+recovery, no-duplicate-PR adoption, retention boundaries),
+`test/batch-proposals.test.ts` (batch atomicity, locks/fencing, branch
+reuse/rebuild, PR-creation crash window, stale-base rebuild), and
+`test/batch-locks.test.ts` (lock acquisition/fencing). `npm test` passes 210
+tests as of 2027-01-02. These are mocked/in-memory D1 + fake GitHub tests; live
+D1/GitHub multirun and a real PR-merge end-to-end are not recorded. See ADR-018
+for accepted limitations.
+
 ## D1 retention
 
 The scheduled Worker cleanup retains detailed `audit_log` events and compact `proposal_dedup` entries for 90 days. Each cleanup processes batches of at most 1,000 rows, capped at 10 batches (10,000 rows) per daily run; later runs continue draining any backlog. The audit cleanup uses `idx_audit_time`; proposal-index cleanup uses `idx_proposal_dedup_created_at`.
@@ -171,6 +201,50 @@ Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`
 - **Backlog size** — watch `proposal_dedup` and `audit_log` row counts and the age of the newest `updated_at`; stale indexes or growing backlogs indicate a stuck cleanup or failed sync.
 - **Retention failures** — alert when a cleanup invocation returns a non-success result (e.g. `AUDIT_RETENTION_CLEANUP_FAILED`, `PROPOSAL_INDEX_CLEANUP_FAILED`), which are surfaced in the D1 error path.
 
+### Alert rules and operator runbook
+
+These are rules to configure in whatever log/alerting backend receives Worker
+logs and D1 metrics; no push-based alerting pipeline is bundled. Thresholds are
+starting points and should be tuned to traffic. Expected authorization denials
+are not incidents; distinguish them by `audit_log.outcome` and reason code.
+
+| Signal                           | Condition                                                                                                                          | First response                                                                                                                |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Unhandled Worker error           | Any `worker.unhandled_error` in 15 minutes, or a rising rate                                                                       | Read the safe reason/correlation ID; check D1/GitHub dependencies; do not log bodies/tokens.                                  |
+| Reconciliation incomplete/failed | Any `reconciliation.incomplete`/`reconciliation.failed`, or >1 consecutive incomplete run                                          | Check lease/cursor, GitHub/D1 errors; run `memory_reconcile_index` after the cause clears.                                    |
+| Index lag/staleness              | `reconciliation_state` not advancing >24h in an active repo, or `search_index` row count drops unexpectedly                        | Run incremental/rebuild; check canonical revisions and GitHub tree; rebuild if the index is corrupt.                          |
+| Proposal backlog                 | Oldest `pending`/`failed` record >1h, or `proposal_dedup` growth without terminal/PR rows                                          | Check audit and PR status; retry idempotently; if a branch/PR exists, adopt it; do not force-move a branch with a PR.         |
+| PR left open after dispatch      | A `dispatched` proposal's PR is open >1h                                                                                           | Check `pr_url`, mergeability, and failed merge; merge manually or retry; verify D1 remains `dispatched`.                      |
+| Cleanup/retention failure        | Non-success cleanup result (`AUDIT_RETENTION_CLEANUP_FAILED`, `PROPOSAL_INDEX_CLEANUP_FAILED`) or cleanup batch cap hit repeatedly | Check D1 errors/backlog; rerun cleanup; investigate index/query performance.                                                  |
+| Auth/policy denial spike         | Denial rate above baseline for an agent/client/path                                                                                | Check token/client status, path rules, and expected denials; rotate/revoke only after cause analysis.                         |
+| Rate-limit errors                | `RATE_LIMITED`/429 rate above baseline                                                                                             | Check per-agent usage; adjust client usage or limits; do not disable the guard globally.                                      |
+| D1 errors/timeouts               | D1 error/timeout rate above baseline or retry loops                                                                                | Check D1 metrics/queues; retry idempotent requests; verify no duplicate PR; reconcile state.                                  |
+| Secret scan blocked              | `SECRET_DETECTED` on a proposal                                                                                                    | Return the rejection to the submitter; do not retry until content is cleaned; verify no write occurred.                       |
+| Credential rotation/revocation   | Drill or incident                                                                                                                  | Revoke/rotate per runbook; verify 401 on the next request; re-enroll; verify recovery.                                        |
+| Backup/restore drill             | Scheduled/manual drill                                                                                                             | Restore a disposable target, verify pair/policy, record evidence; do not restore production without the state/backup runbook. |
+
+Runbook:
+
+1. Identify the event and `correlation_id`; filter Worker logs by `event`,
+   `agent_id`, and canonical path. Do not query or log document bodies,
+   tokens, or credentials.
+2. Check `audit_log` for the matching allow/deny/error and matched rule IDs.
+3. For proposals: read `pr_url`; check PR state/mergeability. If the PR exists,
+   adopt/merge it rather than creating a new one. If the record is pending
+   > 1h with no PR, reconcile by `proposal_id`; if a branch has a PR, fail
+   > closed instead of force-moving it.
+4. For the index: run `memory_reconcile_index` with `memory:write` (incremental
+   or rebuild); check `complete`, `budget_exhausted`, and lease result. If it
+   still fails, investigate GitHub/D1; a rebuild is authoritative from the
+   default branch but may temporarily lag.
+5. For credentials: revoke/rotate with the enrollment CLI; verify the next
+   request returns 401/403; update the client configuration; create a new
+   client/token when required. Do not reuse a rotated secret.
+6. For state/secrets: follow the Terraform/secret runbooks; verify bindings,
+   D1 migrations, and a safe proposal/smoke test after recovery.
+7. Record time, agent/proposal ID, PR number, D1/query result, action, and
+   outcome. Record no secrets or document bodies.
+
 ## Log hygiene
 
 - Worker logs record only operational metadata: agent_id, action, canonical path, outcome, result code, matched authorization rule IDs, and commit SHA when applicable.
@@ -267,26 +341,121 @@ Evidence status: round trip, corrupted/incomplete/invalid rejection, target
 guard, and logging privacy tests are SQLite proxy evidence only. Genuine D1
 backup/restore verification remains OPEN (WSL1 limitation).
 
-### OAuth client and agent rotation/revocation (design only)
+### OAuth client and agent rotation/revocation
 
-- Revocation = D1 status flip plus token invalidation, checked on every request.
-- Rotation requires re-issuing the client secret and updating the hashed value.
-- Recovery from accidental revocation requires operator re-activation; no self-service path exists.
-- Drill: revoke, verify 401 on next request, re-activate, verify recovery. Not yet implemented or tested.
+Revocation is immediate: token validation checks the token revocation timestamp,
+agent status, and client status on every request. `revokeAccessToken` and
+`revokeRefreshToken` set `revoked_at`; agent/client status flips are checked on
+the next request. The operator enrollment CLI is:
 
-### Terraform state backup and recovery (design only)
+- `revoke-agent <agent_id>` — revokes the agent and all active OAuth clients.
+- `revoke-oauth-client <client_id>` — revokes one client.
+- `rotate-oauth-secret <client_id>` — issues a new client secret, stores its
+  peppered hash, revokes that client's existing access/refresh tokens, and
+  prints the new secret once. Update the MCP client configuration and
+  re-authorize.
+- `rotate-agent <agent_id>` — issues a new agent bearer token, revokes all
+  active OAuth clients for the agent, and prints the token once. Create new
+  clients after updating the MCP client configuration.
+- `list-agents` / `list-oauth-clients` — audit status without printing secrets.
 
-- Keep Terraform state in the configured remote backend; back up the state file per provider documentation.
-- Worker secrets are provisioned directly as `secret_text` bindings; never in Terraform.
-- Recovery: restore state, re-apply with `DEPLOY_ENABLED=false`, verify bindings.
+Drill (scratch identity, not production):
 
-### Worker secret rotation (design only)
+1. Create a test agent and OAuth client; obtain a token and confirm it works.
+2. Revoke the agent/client or rotate the secret/agent. Immediately retry the old
+   token/request and confirm 401/403.
+3. For rotation, configure the new secret/token, complete authorization/refresh,
+   and confirm the new credential works while the old one is rejected.
+4. For accidental revocation, create a new agent/client (preferred) or re-activate
+   only after reviewing the cause; if re-activating, rotate secrets and revoke
+   old tokens first. There is no self-service recovery path, and old credentials
+   must not be reused.
+5. Record IDs, times, 401/200 results, and new credential identifiers — never
+   secret values.
 
-- Rotate `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_TOKEN_PEPPER` directly in Cloudflare.
-- Confirm `keep_bindings` preserves them on redeploy.
-- Re-run enrollment and a safe proposal end to end after rotation.
+Tests cover immediate access-token revocation, refresh rotation with old-token
+invalidation, and agent/client status fail-closed (`test/oauth-revocation.test.ts`).
+A live OAuth server/provider drill still requires a deployed instance and
+credentials; that remains owner/environment verification.
+
+### Terraform state backup and recovery
+
+Terraform state may contain sensitive resource data. Encrypt it at rest, restrict
+access, and never commit it. The default local backend is
+`terraform.tfstate.local`; the optional R2 backend uses `backend.hcl`.
+
+Before any migration, state-changing apply, or backend move:
+
+1. Run `terraform plan -out=tfplan` and inspect the changes.
+2. Back up state:
+   - Local: `terraform state pull > /secure/terraform-<timestamp>.tfstate` (or
+     copy `terraform.tfstate.local`); verify it parses and `terraform show` is
+     readable.
+   - R2: `terraform state pull` to an encrypted backup; optionally copy the
+     state object with versioning/object-lock if the bucket provides it.
+3. Record the backend, timestamp, SHA-256, object/key, and restore-drill result.
+
+Recovery:
+
+1. Stop CI/deploy jobs and confirm the correct account, backend, and workspace.
+2. Re-initialize with the intended backend (`terraform init -reconfigure`, or
+   `-migrate-state` when moving from a copy). Verify the backend address.
+3. Restore only with a compatible backup: `terraform state push` is
+   state-replacement and can discard newer resources; prefer restoring the
+   backend object or a migration when possible. Verify with `terraform plan`
+   that the expected changes remain and no unexpected resources appear.
+4. Apply through the manual deploy gate, then verify D1 migrations, Worker
+   bindings/secrets, and smoke tests. Do not restore state over a newer schema
+   without a plan; D1 migrations are forward-only.
+5. If state is lost, reconstruct from backups/provider documentation and test
+   on a scratch workspace/state first. `prevent_destroy` protects D1, but not
+   every resource; do not assume a full rollback is possible.
+
+### Worker secret rotation
+
+Runtime secrets are `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+`GITHUB_APP_PRIVATE_KEY`, and `AGENT_TOKEN_PEPPER`. They are provisioned
+directly as `secret_text` bindings and must never appear in Terraform, state,
+source, plans, or logs.
+
+1. Identify the secret and its dependents. Rotating the GitHub App private key
+   means generating a new key in the GitHub App settings and replacing the old
+   key after verification; keep the old key in escrow only until the new key is
+   confirmed. `AGENT_TOKEN_PEPPER` is disruptive: changing it invalidates all
+   peppered hashes (agent tokens and OAuth client secrets), so plan re-enrollment
+   or secret rotation for every agent/client. ID/installation-ID changes apply
+   only if the App/installation moves.
+2. Store new values in a secret manager/escrow. Do not pass secrets as CLI
+   arguments. Use the Cloudflare dashboard or
+   `cf workers secrets update <NAME> --worker madain --type secret_text` in a
+   controlled shell (the CLI prompts for the value).
+3. Update the secret. If code/bindings change, redeploy through the manual deploy
+   gate and confirm `keep_bindings = ["secret_text"]` preserves runtime secrets.
+   Verify the Worker starts and authenticates.
+4. Verify with `list-agents`, a test OAuth client create/revoke, a read/safe
+   proposal, and log checks for authentication errors. Confirm the old secret/
+   token is rejected.
+5. Roll back only if the platform retains the previous secret value; otherwise
+   re-enter from escrow. Rotate dependents again if rollback is incomplete. Record
+   old/new timestamps and verification evidence.
+
+A live rotation/revocation drill requires a deployed instance and credentials;
+that remains owner/environment verification.
 
 ### Production deployment and migration approval
 
-- CI validation runs checks only; it does not deploy.
-- Any production migration, deployment, credential rotation or policy change requires explicit operator approval and is not automated.
+- `validate.yml` runs checks only and never deploys.
+- `validate-deploy.yml` is manual-only: `workflow_dispatch`, a guard requiring
+  `refs/heads/main`, `DEPLOY_ENABLED=true`, and the exact input
+  `APPLY <commit sha>`, and a deploy job on the `production` GitHub Environment.
+  The deploy job validates, builds, plans, and applies a saved Terraform plan.
+- There is no push-triggered deployment; a merge cannot mutate production by
+  itself.
+- Any production migration, deployment, credential rotation, or policy mutation
+  requires the manual gate plus explicit operator approval. D1 migrations are
+  forward-only; back up/verify state and test restore before schema changes.
+  Do not run an unattended `apply -auto-approve`; apply the saved plan through
+  the gate.
+- If environment protection/reviewers are not configured, the typed confirmation
+  and manual dispatch are the only gates; verify environment protection
+  separately. A live approval exercise is owner/environment verification.

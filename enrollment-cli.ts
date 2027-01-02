@@ -264,6 +264,42 @@ async function cmdRevokeAgent(args: string[]) {
   console.log(`Agent ${agentId} and associated OAuth clients revoked`);
 }
 
+async function cmdRotateAgent(args: string[]) {
+  if (args.length < 1) {
+    console.error("Usage: rotate-agent <agent_id>");
+    process.exit(1);
+  }
+
+  const [agentId] = args;
+
+  const agent = await d1Query(
+    "SELECT agent_id FROM agents WHERE agent_id = ? AND status = 'active'",
+    [agentId],
+  );
+  if (!agent.length) {
+    console.error(`Active agent ${agentId} not found`);
+    process.exit(1);
+  }
+
+  const token = randomBytes(32).toString("base64url");
+  const tokenHash = hashSecret(AGENT_TOKEN_PEPPER, token);
+
+  await d1Query("UPDATE agents SET token_hash = ? WHERE agent_id = ?", [
+    tokenHash,
+    agentId,
+  ]);
+  await d1Query(
+    "UPDATE oauth_clients SET status = 'revoked', revoked_at = ? WHERE agent_id = ? AND status = 'active'",
+    [nowISO(), agentId],
+  );
+
+  console.log(`Agent token rotated: ${agentId}`);
+  console.log(`  bearer_token (save this - shown once): ${token}`);
+  console.log(
+    "Active OAuth clients were revoked; create new clients after updating the MCP client configuration.",
+  );
+}
+
 async function cmdRevokeOAuthClient(args: string[]) {
   if (args.length < 1) {
     console.error("Usage: revoke-oauth-client <client_id>");
@@ -303,6 +339,14 @@ async function cmdRotateOAuthSecret(args: string[]) {
   await d1Query(
     `UPDATE oauth_clients SET client_secret_hash = ? WHERE client_id = ?`,
     [newSecretHash, clientId],
+  );
+  await d1Query(
+    `UPDATE oauth_access_tokens SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL`,
+    [nowISO(), clientId],
+  );
+  await d1Query(
+    `UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE client_id = ? AND revoked_at IS NULL`,
+    [nowISO(), clientId],
   );
 
   console.log(`OAuth client secret rotated:`);
@@ -371,6 +415,7 @@ const commands: Record<string, (args: string[]) => Promise<void>> = {
   "create-agent": cmdCreateAgent,
   "create-oauth-client": cmdCreateOAuthClient,
   "revoke-agent": cmdRevokeAgent,
+  "rotate-agent": cmdRotateAgent,
   "revoke-oauth-client": cmdRevokeOAuthClient,
   "rotate-oauth-secret": cmdRotateOAuthSecret,
   "list-agents": cmdListAgents,
@@ -392,6 +437,7 @@ async function main() {
       "  create-oauth-client <agent_id> [redirect_uris_json] [scopes_json]",
     );
     console.error("  revoke-agent <agent_id>");
+    console.error("  rotate-agent <agent_id>");
     console.error("  revoke-oauth-client <client_id>");
     console.error("  rotate-oauth-secret <client_id>");
     console.error("  list-agents");

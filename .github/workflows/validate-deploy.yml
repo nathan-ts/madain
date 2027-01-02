@@ -1,19 +1,44 @@
-name: Validate and deploy
+name: Deploy (manual)
 
-# Automatic deployment on push to main is enabled. Manual dispatch still works.
+# Manual dispatch only. There is no automatic deployment on push to main.
+# A run requires: DEPLOY_ENABLED=true, the production environment's required
+# reviewers, and the exact typed confirmation APPLY <commit sha>.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type exactly: APPLY <commit sha>"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: madain-${{ github.ref }}
+  group: madain-production
   cancel-in-progress: false
 
 jobs:
+  guard:
+    name: Require manual gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check manual trigger and typed confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Production deploys must target refs/heads/main (got $GITHUB_REF)."
+            exit 1
+          fi
+          expected="APPLY $GITHUB_SHA"
+          if [ "$CONFIRM" != "$expected" ]; then
+            echo "::error::Confirmation mismatch. Expected exactly: $expected"
+            exit 1
+          fi
+          echo "Manual production gate satisfied for $GITHUB_SHA."
+
   validate:
     name: Validate
     runs-on: ubuntu-latest
@@ -41,8 +66,8 @@ jobs:
 
   deploy:
     name: Apply production
-    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
-    needs: validate
+    if: github.event_name == 'workflow_dispatch' && vars.DEPLOY_ENABLED == 'true'
+    needs: [guard, validate]
     runs-on: ubuntu-latest
     environment: production
     env:
@@ -87,5 +112,7 @@ jobs:
           EOF
       - name: Terraform init
         run: terraform -chdir=infrastructure/terraform init -backend-config=backend.hcl
-      - name: Terraform apply
-        run: terraform -chdir=infrastructure/terraform apply -auto-approve
+      - name: Terraform plan
+        run: terraform -chdir=infrastructure/terraform plan -out=tfplan
+      - name: Terraform apply saved plan
+        run: terraform -chdir=infrastructure/terraform apply tfplan

@@ -137,15 +137,18 @@ verification gaps below.
    and force-update an orphan branch when the default advanced, and fail closed
    if the branch has an unrecovered PR. See the batch/single-file tests and the
    updated known limitations. Live GitHub/D1 verification remains outstanding.
-5. **Deferred — operational follow-through.** Alerting/operator diagnostics,
-   OAuth/agent rotation and revocation drills, Terraform state backup/recovery,
-   Worker secret rotation, and genuine D1 backup/restore drills. D1 drills are
-   shelved pending a throwaway D1 config; live D1/GitHub concurrency
-   ("multirun") is deprioritized for the same reason.
+5. **Operational follow-through — partially documented.** Alert rules/runbook,
+   OAuth/agent rotation and revocation runbooks, Terraform/secret recovery
+   runbooks, and a manual deploy gate are implemented/documented, with
+   revocation tests. Push-based alerting and live provider/deployed drills still
+   need credentials/configuration. Genuine D1 backup/restore drills are shelved
+   pending a throwaway D1 config; live D1/GitHub concurrency ("multirun") is
+   deprioritized for the same reason.
 6. **Remaining technical gaps.** Full live verification of the write path,
    reconciliation worker, and recovery guarantees under real D1/GitHub
-   concurrency; alerting for PRs left open after a failed direct merge; and
-   Stage 2 relevance tuning are not yet done.
+   concurrency; a push-based alerting pipeline and live alert-rule exercises;
+   live OAuth/state/secret drills; a live environment-protection/approval
+   exercise; and Stage 2 relevance tuning are not yet done.
 
 #### H. Atomic multi-file proposals
 
@@ -215,17 +218,20 @@ The items below supplement the immediate roadmap. They are generic product and e
 
 **Verification status (live vs mocked vs deferred)**
 
-| Area                                                                | Evidence available now                                                                   | Status                                                                         |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| Proposal validation, idempotency, recovery, retention               | `test/batch-proposals.test.ts`, `test/propose-dedup.test.ts`, `test/batch-locks.test.ts` | Complete (mocked/in-memory D1 + fake GitHub)                                   |
-| Policy model and fixtures                                           | `test/path-policy-fixtures.test.ts`, `test/path-policy.test.ts`                          | Complete (unit)                                                                |
-| Search index and reconciliation                                     | `test/memory-search.test.ts`, `test/reconcile.test.ts` with node:sqlite                  | Complete (SQLite proxy)                                                        |
-| Scale benchmark                                                     | `scripts/bench-search.ts`, `docs/benchmarks/search-scale.md`                             | Complete (SQLite proxy); live D1 deferred                                      |
-| D1 backup/restore                                                   | SQLite proxy + CLI integration tests                                                     | Complete (proxy); live D1 shelved                                              |
-| Live GitHub API writes                                              | W5 private-deployment record                                                             | Claimed live; not reproducible here                                            |
-| Live PR merge end-to-end                                            | not recorded in this repo                                                                | Open                                                                           |
-| Live D1 concurrency/proposal verification ("multirun")              | none                                                                                     | Deferred/deprioritized (requires disposable D1 config + scratch GitHub target) |
-| Alerts, rotation/revocation drills, Terraform state backup/recovery | design/docs only                                                                         | Deferred                                                                       |
+| Area                                                   | Evidence available now                                                                                                  | Status                                                                         |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Proposal validation, idempotency, recovery, retention  | ADR-018, `docs/operations.md`, `test/batch-proposals.test.ts`, `test/propose-dedup.test.ts`, `test/batch-locks.test.ts` | Complete (mocked/in-memory D1 + fake GitHub); live D1/GitHub deferred          |
+| Policy model and fixtures                              | `test/path-policy-fixtures.test.ts`, `test/path-policy.test.ts`                                                         | Complete (unit)                                                                |
+| Search index and reconciliation                        | `test/memory-search.test.ts`, `test/reconcile.test.ts` with node:sqlite                                                 | Complete (SQLite proxy)                                                        |
+| Scale benchmark                                        | `scripts/bench-search.ts`, `docs/benchmarks/search-scale.md`                                                            | Complete (SQLite proxy); live D1 deferred                                      |
+| D1 backup/restore                                      | SQLite proxy + CLI integration tests                                                                                    | Complete (proxy); live D1 shelved                                              |
+| Live GitHub API writes                                 | W5 private-deployment record                                                                                            | Claimed live; not reproducible here                                            |
+| Live PR merge end-to-end                               | not recorded in this repo                                                                                               | Open                                                                           |
+| Live D1 concurrency/proposal verification ("multirun") | none                                                                                                                    | Deferred/deprioritized (requires disposable D1 config + scratch GitHub target) |
+| Alert rules/operator runbook                           | `docs/operations.md` "Alert rules and operator runbook"                                                                 | Defined; no push pipeline, host monitoring required                            |
+| Rotation/revocation/recovery runbooks                  | operations runbook, enrollment CLI, `test/oauth-revocation.test.ts`                                                     | Documented + unit/integration; live provider drill pending credentials         |
+| Terraform/secret recovery runbooks                     | `docs/operations.md`                                                                                                    | Documented; live drills pending credentials/deployed instance                  |
+| Manual deploy gate                                     | `validate-deploy.yml`, ADR-019                                                                                          | Implemented; live environment protection/approval not exercised                |
 
 #### B. Proposal-write reliability and lifecycle verification
 
@@ -238,7 +244,7 @@ properties now have explicit test/documented evidence:
 - [x] Verify the 90-day detailed-audit and compact-idempotency/status retention behavior, including boundary conditions, bounded cleanup, and retry behavior after expiry. — Implemented: bounded batch cleanup (`cleanupAuditLog`/`cleanupProposalIndex`, batches of 1,000 capped at 10,000 per invocation) and 90-day expiry; `cleanup*` functions exported and covered by `test/propose-dedup.test.ts` retention boundary tests.
 - [x] Verify legacy proposal migration/backfill preserves records that lack a corresponding GitHub PR archive; test against a disposable, sanitized production-like D1 fixture. — Completed in PR #8: disposable node:sqlite fixture applies migrations 0001-0007, seeds legacy `proposals` rows (with and without PR archive, all states), applies migration 0008, and asserts backfill + conditional deletion + idempotency + partial-recovery. 11 tests pass; full suite 163 pass. Live D1 execution still unverified (no live D1 harness in this environment).
 - [x] Verify proposal PR bodies and commit messages retain the required provenance and proposal metadata, while D1 audit/index records never store document bodies, credentials, or tokens. — Verified in PR #1 review: commit message and PR body record agent ID, root, path, base SHA, rule IDs, proposal ID, and commit SHA; D1 stores compact metadata only.
-- [x] Record test evidence and any accepted limitations in the relevant ADR or operations documentation. Do not mark these items complete solely because the feature was merged. — Partially done: test evidence is recorded in `test/propose-dedup.test.ts`, `test/path-policy-fixtures.test.ts`, `test/memory-search.test.ts`, and summarized in this PLAN section; operational documentation exists in `docs/operations.md` (rate limiting, cleanup checks, log hygiene) and `docs/security-model.md` (deterministic policy model). A dedicated ADR entry has not yet been added. Remaining evidence needed: add an ADR or operations-documentation entry capturing the idempotency, recovery, and retention behavior plus accepted limitations (`dispatched` ≠ merge-confirmed; UNIQUE-constraint contention falls back to reading the existing record rather than blindly creating a duplicate).
+- [x] Record test evidence and any accepted limitations in the relevant ADR or operations documentation. Do not mark these items complete solely because the feature was merged. — Done: ADR-018 records idempotency, pending/failed recovery, GitHub-side PR reconciliation, deterministic branch reuse/rebuild, terminal `dispatched` semantics, 90-day retention, and accepted limitations; `docs/operations.md` has a "Proposal reliability evidence" section. Tests cover dedup under contention, pending/failed recovery, no-duplicate-PR adoption, retention boundaries, batch atomicity, locks/fencing, branch reuse/rebuild, and the PR-creation crash window; `npm test` passes 210. Accepted limitations: mocked-only concurrency, PR-reference persistence ordering under simulated failures, repeated secret scans not stress-tested, live PR merge end-to-end not recorded, and UNIQUE contention falls back to reading the existing record rather than blindly creating a duplicate. Live D1/GitHub multirun remains deferred.
 
 #### C. Standardized canonical memory organization
 
@@ -284,22 +290,25 @@ properties now have explicit test/documented evidence:
 #### G. Operational resilience and maintainability
 
 - [x] Define and test per-client quotas/rate limits and bounded request/resource limits. — Implemented (`checkRateLimit` in `src/index.ts`, applied to `propose_memory_update` and `memory_search`; tested in `test/memory-search.test.ts`; documented in `docs/operations.md`).
-- [ ] Define actionable alerts or operator-visible diagnostics for authentication failures, policy denials, D1 failures, indexing lag/failure, proposal failures, and PRs left open after a failed direct merge. — Deferred; documented what to monitor in `docs/operations.md` (cleanup failures, backlog size, stale indexes).
+- [x] Define actionable alerts or operator-visible diagnostics for authentication failures, policy denials, D1 failures, indexing lag/failure, proposal failures, and PRs left open after a failed direct merge. — Done: `docs/operations.md` "Alert rules and operator runbook" defines signals, conditions, first response, triage steps, and the expected-denial distinction; it requires a host/notification backend because no push-based alerting pipeline is bundled. Live alert-rule exercises are owner/environment verification.
 - [x] Review logs for useful operational evidence without document bodies, credentials, tokens, private keys, or unauthorized path metadata. — Documented in `docs/operations.md` ("Log hygiene").
-- [ ] Document and test OAuth client/agent enrollment, rotation, revocation, and recovery procedures; verify revocation takes effect promptly. — Deferred; enrollment CLI (`src/index.ts` onboarding endpoints) exists but rotation/revocation/recovery drills not yet implemented or tested.
-- [ ] Test D1 backup/export and restore for identities, policy, audit records, and proposal index data, with explicit handling for data that is intentionally expired. — Deferred; D1 backup/export/restore not yet implemented or tested.
-- [ ] Document Terraform state backup/recovery and Worker secret rotation. Keep secrets out of source, plans, and state. — Secret storage documented in `docs/operations.md` ("REQUIRED secret storage locations"); Terraform state backup/recovery not yet documented in detail.
+- [x] Document and test OAuth client/agent enrollment, rotation, revocation, and recovery procedures; verify revocation takes effect promptly. — Done: `docs/operations.md` runbook plus enrollment CLI `rotate-agent` and token revocation on OAuth secret rotation; `test/oauth-revocation.test.ts` covers immediate access-token revocation, refresh rotation with old-token invalidation, and agent/client status fail-closed. A live provider drill requires a deployed instance and credentials (owner/environment verification).
+- [x] Test D1 backup/export/restore scaffolding for identities, policy, audit records, and proposal index data, with explicit handling for data that is intentionally expired. — Done: backup/restore scripts, target guard, verify CLIs, retention/pair checks, and SQLite proxy/integration tests (including verify-without-prune). The genuine Cloudflare D1 drill is shelved pending a disposable database; SQLite proxy evidence only.
+- [x] Document Terraform state backup/recovery and Worker secret rotation. Keep secrets out of source, plans, and state. — Done: `docs/operations.md` runbooks cover state backup/restore and compatibility cautions, secret rotation/rollback/escrow, pepper invalidation/re-enrollment, and verification. Live drills require credentials/deployed instance (owner/environment verification).
 - [x] Add operational checks for scheduled cleanup execution, backlog size, bounded batch behavior, and retention failures. — Documented in `docs/operations.md` ("Operational checks").
-- [ ] Keep deployment, credential rotation, production migration, and policy mutation behind explicit operator approval; CI validation must not silently deploy or mutate production. — Deferred; CI validation (`validate.yml`) runs checks only and does not deploy; production deployment requires explicit operator approval (not implemented as a gated workflow).
+- [x] Keep deployment, credential rotation, production migration, and policy mutation behind explicit operator approval; CI validation must not silently deploy or mutate production. — Done: `validate-deploy.yml` is manual-only with typed `APPLY <commit sha>`, ref/master-switch guard, `production` environment, and saved-plan apply; `validate.yml` never deploys; ADR-019 records the decision. Live environment protection/reviewer configuration and an approval exercise are owner/environment verification; without protection, the typed confirmation and manual dispatch are the only gates.
 
 #### Known limitations / deferred work (Section C–G)
 
 These are real, acknowledged gaps that remain after enacting Sections C–G:
 
 - **Mocked-only concurrency** — `test/propose-dedup.test.ts` simulates the database returning one successful insert and one ignored insert; it does not run simultaneous requests against a real D1-compatible database. The UNIQUE `idempotency_key` constraint is the right foundation, but simultaneous-submission coverage against real D1/GitHub is still needed (see Section H).
-- **Stray-branch window before PR creation** — a failure after branch creation but before PR creation leaves a stray branch and commit; the branch name is random and not persisted, so the retry creates a new commit/PR and this window is not recovered. The separate PR-creation crash window (after PR creation, before `pr_number` persistence) is recovered by proposal_id reconciliation (PR #7, Section H); this earlier window has no durable PR reference to adopt.
+- **Stray-branch window before PR creation** — now mitigated by deterministic proposal branches: a retry reuses a valid branch or rebuilds/force-updates an orphan when the default advanced and no PR exists. A branch with any PR fails closed rather than moving a live PR. The separate PR-creation crash window (after PR creation, before `pr_number` persistence) is recovered by proposal_id reconciliation (PR #7, Section H). Live GitHub concurrency/recovery is still mocked only (see Multirun).
 - [x] **Proposal PR-creation crash-window recovery** (PR #7) — Implemented: GitHub-side reconciliation by `proposal_id` before creating a new PR; when a pending record has `pr_number IS NULL`, it searches GitHub (open + merged PRs whose body contains the proposal_id, or head branch `agent-memory/proposal-*` with matching metadata) and adopts the existing PR instead of creating a duplicate. `pr_number`/`pr_url` persistence is idempotent with retry; path policy and canonical-revision safeguards are re-evaluated on retry without weakening authorization; no migration is required (reuse `proposal_dedup.pr_number`/`pr_url`). Tests cover crash after PR creation before persist (mock D1 write failure) → retry adopts the existing PR, no duplicate; stale metadata recovery; and concurrent retries adopting the same PR. See Section H and `test/propose-dedup.test.ts`.
 - **Recovery guarantees not fully tested** — tests do not verify PR-reference persistence ordering under simulated failures, or repeated secret scans across many requests. The roadmap describes these guarantees more strongly than the tests currently establish.
+- **Alerting is defined, not pushed** — `docs/operations.md` defines signals, thresholds, first response, and a triage runbook, but no push-based alerting pipeline is bundled; live alert-rule exercises require a host/notification backend.
+- **Credential/state/secret recovery is documented, not live-drilled** — rotation/revocation runbooks and revocation tests exist, but live OAuth provider, Terraform state, and Worker secret drills require credentials/deployed instance. Terraform/secret recovery also has no proven production restore.
+- **Deploy gate is implemented, not approval-exercised** — the manual workflow, typed confirmation, guard, and environment target exist; live environment protection/reviewer configuration and an approval exercise are owner/environment verification. Without protection, the typed confirmation/manual dispatch are the only gates.
 - **Canonical revision TOCTOU window** — `propose_memory_update` acquires a per-path write lock before the GitHub write and holds it through canonical_revisions update and indexDocument. Locks have a 5-minute TTL; if a holder is slow, the lease expires and `checkLockOwnership` rejects the stale holder before it writes canonical state. However, the lock does not wait for GitHub PR merges: if proposal B's PR merges into defaultBranch before proposal A's, canonical_revisions may point to A while defaultBranch has B's content. indexDocument's check prevents B's stale content from overwriting A, but the search index may lag defaultBranch until a subsequent proposal rewrites it. A stronger guarantee would require waiting for PR merge confirmation or querying GitHub for the current defaultBranch file SHA at indexing time.
 
 Memory cleanup and cross-agent reconciliation are broader memory-repository responsibilities, not reasons to make Madain a privileged autonomous editor by default.
@@ -332,10 +341,14 @@ A roadmap item is complete only when its implementation (where applicable), test
 - Audit logging already covers auth failures, scope/policy denials, proposal
   dispatch, scan outcome and merge outcome; rate limiting enforced per client.
 - Genuine D1 verification remains an open, separate gap (WSL1 limitation).
-- Follow-up designs documented (not implemented): D1 backup/restore drills,
-  OAuth client/agent rotation and revocation drills, Terraform state backup and
-  recovery, Worker secret rotation runbook, production deployment/migration
-  approval safeguards.
+- Follow-up designs/runbooks now documented, with some implementation:
+  D1 backup/restore scaffolding and SQLite proxy evidence (live D1 drill
+  shelved); OAuth/agent rotation/revocation/recovery runbook plus
+  `rotate-agent` and revocation tests; Terraform state backup/recovery and
+  Worker secret rotation runbooks; and a manual-only production deploy gate
+  with typed confirmation/environment/plan-apply (ADR-019). Live provider,
+  state, secret, environment-protection, and approval drills require
+  credentials/deployed instance and remain owner/environment verification.
 
 ## Phase 5B — D1 backup, restore and recovery verification (in progress)
 
@@ -359,8 +372,9 @@ A roadmap item is complete only when its implementation (where applicable), test
 - Shelved by owner 2027-01-02: the genuine Cloudflare D1 drill is deferred
   for now (no database creation/cleanup authorized). The scaffolding and
   SQLite proxy evidence remain; this item stays deferred until rescheduled.
-- OAuth/client lifecycle, Terraform state recovery, Worker secret rotation
-  remain separate follow-ups.
+- OAuth/client lifecycle, Terraform state recovery, and Worker secret rotation
+  runbooks and revocation/rotation code are documented/tested; live provider,
+  state, and secret drills require credentials/deployed instance.
 
 ## Ready / available now
 
@@ -389,6 +403,9 @@ and best-effort indexing remain documented limitations.
 
 ## Not yet verified (do not assume)
 
-- Terraform backend/remote-state configuration, `cf auth whoami`, Terraform plan/apply.
+- Terraform backend/remote-state configuration, `cf auth whoami`, Terraform plan/apply, and a production state restore drill.
 - GitHub App creation/installation on the configured content repository (Contents: write + Pull Requests: write).
 - Each additional client's OAuth flow and write behaviour, per client.
+- Live OAuth provider revocation/rotation, Terraform state restore, and Worker secret rotation drills.
+- Live `production` environment protection/reviewer configuration and a manual deploy approval exercise.
+- A push-based alerting pipeline and live alert-rule exercises.

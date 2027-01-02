@@ -80,6 +80,33 @@ Gateway rules protect only clients using Madain. For data that must be inaccessi
 
 The D1 proposal record moves `pending` → `dispatched` and never transitions again. `dispatched` means processing is complete, not that the merge is confirmed. `get_proposal_status` reads only the D1 record and does not query GitHub, so clients must not poll for a `merged` state; the schema values `merged`, `rejected`, and `failed` are reserved and currently unused. Merge certainty comes from the PR itself.
 
+## ADR-018 — Proposal reliability, retention, and accepted limits
+
+**Status:** Accepted (2027-01-02)
+
+Database-backed idempotency (`proposal_dedup.idempotency_key` UNIQUE with
+`INSERT OR IGNORE`), pending/failed retry under the same `proposal_id`,
+GitHub-side PR reconciliation by durable proposal ID, deterministic branch
+reuse/rebuild with fail-closed behavior when a PR exists, terminal
+`dispatched` semantics (processing complete, merge not confirmed), 90-day
+bounded retention with GitHub PRs/commits as the durable archive, and explicit
+accepted limitations (mocked-only concurrency, no cross-system transaction,
+index lag/out-of-order merges, retention expiry). See the ADR for evidence and
+limitations.
+
+## ADR-019 — Manual-only production deploys with typed confirmation and protected environments
+
+**Status:** Accepted (2027-01-02)
+
+Production deploys are manual-only: no push trigger, a guard requiring
+`refs/heads/main`, `DEPLOY_ENABLED=true`, and the exact input
+`APPLY <commit sha>`, and a deploy job on the `production` GitHub Environment.
+The deploy job validates, builds, plans, and applies a saved Terraform plan.
+Environment protection/reviewers must be configured; if not, the typed
+confirmation and manual dispatch are the only gates. `validate.yml` remains
+check-only. Live environment-protection/reviewer configuration and an approval
+exercise are owner/environment verification items.
+
 ## Official documentation
 
 - Terraform Worker resource: https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs/resources/workers_script
