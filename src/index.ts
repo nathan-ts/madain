@@ -1032,6 +1032,33 @@ export interface BatchFile {
   content: string;
 }
 
+// Acquire locks for every path in sorted order, polling briefly if another
+// holder is in flight. If a holder completes first, the caller re-reads the
+// dedup record and adopts its PR number instead of creating a duplicate.
+async function acquireBatchLocks(
+  env: Env,
+  paths: string[],
+  holder: string,
+  timeoutMs = 15000,
+): Promise<string[] | null> {
+  const acquired: string[] = [];
+  const deadline = Date.now() + timeoutMs;
+  for (const p of [...paths].sort()) {
+    let ok = false;
+    while (Date.now() < deadline) {
+      ok = await acquireWriteLock(env, p, holder);
+      if (ok) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (!ok) {
+      for (const ap of acquired) await releaseWriteLock(env, ap, holder);
+      return null;
+    }
+    acquired.push(p);
+  }
+  return acquired;
+}
+
 export async function proposeMemoryUpdateBatch(
   env: Env,
   agent: Agent,
@@ -1039,7 +1066,13 @@ export async function proposeMemoryUpdateBatch(
     files,
     title,
     summary,
-  }: { files: BatchFile[]; title: string; summary: string },
+    lockTimeoutMs,
+  }: {
+    files: BatchFile[];
+    title: string;
+    summary: string;
+    lockTimeoutMs?: number;
+  },
 ): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
   if (!checkRateLimit(agent.agent_id)) {
     return {
@@ -1223,7 +1256,8 @@ export async function proposeMemoryUpdateBatch(
     .run();
 
   let existing: any = null;
-  if ((dedupResult.meta?.changes ?? 0) === 1) {
+  const isWinner = (dedupResult.meta?.changes ?? 0) === 1;
+  if (isWinner) {
     existing = {
       proposal_id: proposalId,
       state: "pending",
@@ -1261,175 +1295,299 @@ export async function proposeMemoryUpdateBatch(
     };
   }
   const effectiveProposalId = existing?.proposal_id ?? proposalId;
+  console.log("BATCH", {
+    isWinner,
+    hasExisting: !!existing,
+    pr: existing?.pr_number,
+    state: existing?.state,
+  });
 
-  // Acquire locks for all paths in deterministic (sorted) order.
+  // Acquire locks for all paths in deterministic (sorted) order, waiting
+  // briefly for an in-flight holder. After acquiring, a non-winner re-reads
+  // the dedup record so it adopts the winner's PR instead of creating one.
   const lockHolder = agent.agent_id + ":" + crypto.randomUUID();
   const sortedPaths = [...normalized.map((n) => n.path)].sort();
-  const acquired: string[] = [];
-  for (const p of sortedPaths) {
-    const ok = await acquireWriteLock(env, p, lockHolder);
-    if (!ok) {
-      for (const ap of acquired) await releaseWriteLock(env, ap, lockHolder);
-      await audit(env, agent.agent_id, "write", p, "error", "WRITE_LOCK_HELD");
+  const acquired = await acquireBatchLocks(
+    env,
+    sortedPaths,
+    lockHolder,
+    lockTimeoutMs ?? 15000,
+  );
+  if (!acquired) {
+    await audit(
+      env,
+      agent.agent_id,
+      "write",
+      sortedPaths.join(","),
+      "error",
+      "WRITE_LOCK_HELD",
+    );
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Write lock held by another proposal; retry later.",
+        },
+      ],
+    };
+  }
+  if (!isWinner) {
+    const fresh = await env.DB.prepare(
+      "SELECT proposal_id, state, pr_number, pr_url FROM proposal_dedup WHERE idempotency_key = ?",
+    )
+      .bind(idempotencyKey)
+      .first<{
+        proposal_id: string;
+        state: string;
+        pr_number: number | null;
+        pr_url: string | null;
+      }>();
+    if (fresh && (fresh.state === "dispatched" || fresh.state === "merged")) {
       return {
-        isError: true,
         content: [
-          { type: "text", text: "Write lock held by another proposal." },
+          {
+            type: "text",
+            text: JSON.stringify({
+              proposal_id: fresh.proposal_id,
+              state: fresh.state,
+              pr_number: fresh.pr_number,
+              pr_url: fresh.pr_url,
+              commit_sha: null,
+              idempotent: true,
+            }),
+          },
         ],
       };
     }
-    acquired.push(p);
+    if (fresh && fresh.pr_number != null) {
+      existing = fresh;
+    }
   }
 
   try {
-    // GitHub: get default branch latest commit
-    const repoResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY,
-    );
-    const repoData = (await repoResp.json()) as { default_branch?: string };
-    const defaultBranch = repoData.default_branch || "main";
-    const refResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
-    );
-    const refData = (await refResp.json()) as { object?: { sha?: string } };
-    const latestCommitSha = refData.object?.sha;
-    if (!latestCommitSha) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to get latest commit SHA." }],
-      };
+    // PR crash-window recovery for batches: if a non-terminal record exists
+    // with no persisted PR number, reconcile GitHub BEFORE creating any
+    // branch/commit/PR. Never treat an inconclusive search as absence.
+    let recoveredPr: { number: number; html_url: string } | null = null;
+    const existingIsTerminal =
+      existing?.state === "dispatched" || existing?.state === "merged";
+    if (existing && !existingIsTerminal) {
+      if (existing.pr_number != null) {
+        recoveredPr = {
+          number: existing.pr_number,
+          html_url: existing.pr_url ?? "",
+        };
+      } else {
+        const reconciliation = await findExistingPrByProposalId(
+          env,
+          env.GITHUB_REPOSITORY,
+          effectiveProposalId,
+        );
+        if (reconciliation.kind === "inconclusive") {
+          await audit(
+            env,
+            agent.agent_id,
+            "write",
+            normalized.map((n) => n.path).join(","),
+            "error",
+            "PR_RECONCILIATION_INCONCLUSIVE",
+          );
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text:
+                  "Proposal reconciliation with GitHub was inconclusive (" +
+                  reconciliation.reason +
+                  "); retry later. No new PR was created.",
+              },
+            ],
+          };
+        }
+        if (reconciliation.kind === "found") recoveredPr = reconciliation;
+        // not_found: we hold all locks and no PR exists, so it is safe to
+        // create (covers the winner and a genuine retry after a pre-PR failure).
+      }
     }
 
-    // Create one tree containing all files.
-    const treeEntries = normalized.map((n) => ({
-      path: n.path,
-      mode: "100644",
-      type: "blob",
-      content: n.content,
-    }));
-    const treeResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/trees",
-      {
-        method: "POST",
-        body: JSON.stringify({ base_tree: latestCommitSha, tree: treeEntries }),
-      },
-    );
-    if (!treeResp.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create tree." }],
-      };
-    }
-    const treeData = (await treeResp.json()) as { sha?: string };
-    const treeSha = treeData.sha;
-    if (!treeSha)
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to get tree SHA." }],
-      };
+    let commitSha = "";
+    let prNumber = 0;
+    let prUrl: string | null = null;
+    if (!recoveredPr) {
+      // GitHub: get default branch latest commit
+      const repoResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY,
+      );
+      const repoData = (await repoResp.json()) as { default_branch?: string };
+      const defaultBranch = repoData.default_branch || "main";
+      const refResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/ref/heads/" + defaultBranch,
+      );
+      const refData = (await refResp.json()) as { object?: { sha?: string } };
+      const latestCommitSha = refData.object?.sha;
+      if (!latestCommitSha) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get latest commit SHA." }],
+        };
+      }
 
-    // Create one commit.
-    const commitResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/commits",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          message:
-            "Propose batch: " +
-            title.replace(/[\r\n]+/g, " ") +
-            "\n\nAgent: " +
-            agent.agent_id +
-            "\nPaths: " +
-            normalized.map((n) => n.path).join(", ") +
-            "\nProposal-ID: " +
-            effectiveProposalId,
-          tree: treeSha,
-          parents: [latestCommitSha],
-        }),
-      },
-    );
-    if (!commitResp.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create commit." }],
-      };
-    }
-    const commitData = (await commitResp.json()) as { sha?: string };
-    const commitSha = commitData.sha ?? null;
-    if (!commitSha)
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to get commit SHA." }],
-      };
+      // Create one tree containing all files.
+      const treeEntries = normalized.map((n) => ({
+        path: n.path,
+        mode: "100644",
+        type: "blob",
+        content: n.content,
+      }));
+      const treeResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/trees",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            base_tree: latestCommitSha,
+            tree: treeEntries,
+          }),
+        },
+      );
+      if (!treeResp.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create tree." }],
+        };
+      }
+      const treeData = (await treeResp.json()) as { sha?: string };
+      const treeSha = treeData.sha;
+      if (!treeSha)
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get tree SHA." }],
+        };
 
-    // Create one branch.
-    const newBranch =
-      "agent-memory/proposal-" +
-      crypto.randomUUID().replace(/-/g, "").slice(0, 8);
-    const createRefResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
-      {
-        method: "POST",
-        body: JSON.stringify({
-          ref: "refs/heads/" + newBranch,
-          sha: commitSha,
-        }),
-      },
-    );
-    if (!createRefResp.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create branch." }],
-      };
-    }
+      // Create one commit.
+      const commitResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/commits",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            message:
+              "Propose batch: " +
+              title.replace(/[\r\n]+/g, " ") +
+              "\n\nAgent: " +
+              agent.agent_id +
+              "\nPaths: " +
+              normalized.map((n) => n.path).join(", ") +
+              "\nProposal-ID: " +
+              effectiveProposalId,
+            tree: treeSha,
+            parents: [latestCommitSha],
+          }),
+        },
+      );
+      if (!commitResp.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create commit." }],
+        };
+      }
+      const commitData = (await commitResp.json()) as { sha?: string };
+      commitSha = commitData.sha ?? "";
+      if (!commitSha)
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get commit SHA." }],
+        };
 
-    // Create one PR.
-    const prBody = JSON.stringify({
-      title: title,
-      head: newBranch,
-      base: defaultBranch,
-      body:
-        summary +
-        "\n\n**Proposal metadata (durable archive):**\n\n```json\n" +
-        JSON.stringify(
-          {
-            proposal_id: effectiveProposalId,
-            agent_id: agent.agent_id,
-            paths: normalized.map((n) => n.path),
-          },
-          null,
-          2,
-        ) +
-        "\n```",
-    });
-    const prResp = await githubRequest(
-      env,
-      "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
-      { method: "POST", body: prBody },
-    );
-    if (!prResp.ok) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: "Failed to create pull request." }],
-      };
-    }
-    const prData = (await prResp.json()) as {
-      number?: number;
-      html_url?: string;
-    };
-    const prNumber = prData.number ?? 0;
-    const prUrl = prData.html_url ?? null;
+      // Create one branch.
+      const newBranch =
+        "agent-memory/proposal-" +
+        crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+      const createRefResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/refs",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            ref: "refs/heads/" + newBranch,
+            sha: commitSha,
+          }),
+        },
+      );
+      if (!createRefResp.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create branch." }],
+        };
+      }
 
-    await env.DB.prepare(
-      `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
-    )
-      .bind(prNumber, prUrl, now, effectiveProposalId)
-      .run();
+      // Create one PR.
+      const prBody = JSON.stringify({
+        title: title,
+        head: newBranch,
+        base: defaultBranch,
+        body:
+          summary +
+          "\n\n**Proposal metadata (durable archive):**\n\n```json\n" +
+          JSON.stringify(
+            {
+              proposal_id: effectiveProposalId,
+              agent_id: agent.agent_id,
+              paths: normalized.map((n) => n.path),
+            },
+            null,
+            2,
+          ) +
+          "\n```",
+      });
+      const prResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/pulls",
+        { method: "POST", body: prBody },
+      );
+      if (!prResp.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to create pull request." }],
+        };
+      }
+      const prData = (await prResp.json()) as {
+        number?: number;
+        html_url?: string;
+      };
+      prNumber = prData.number ?? 0;
+      prUrl = prData.html_url ?? null;
+
+      await env.DB.prepare(
+        `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
+      )
+        .bind(prNumber, prUrl, now, effectiveProposalId)
+        .run();
+    } else {
+      prNumber = recoveredPr.number;
+      prUrl = recoveredPr.html_url;
+      try {
+        const prHeadResp = await githubRequest(
+          env,
+          "/repos/" + env.GITHUB_REPOSITORY + "/pulls/" + prNumber,
+        );
+        const prHeadData = (await prHeadResp.json()) as {
+          head?: { sha?: string };
+        };
+        commitSha = prHeadData.head?.sha ?? "";
+      } catch {}
+      // Persist the recovered PR number immediately so the next retry is
+      // idempotent and does not re-create anything.
+      await env.DB.prepare(
+        `UPDATE proposal_dedup SET pr_number = ?, pr_url = ?, updated_at = ? WHERE proposal_id = ?`,
+      )
+        .bind(prNumber, prUrl, now, effectiveProposalId)
+        .run();
+    }
 
     // best-effort merge
     try {
