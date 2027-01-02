@@ -1326,40 +1326,40 @@ export async function proposeMemoryUpdateBatch(
       ],
     };
   }
-  if (!isWinner) {
-    const fresh = await env.DB.prepare(
-      "SELECT proposal_id, state, pr_number, pr_url FROM proposal_dedup WHERE idempotency_key = ?",
-    )
-      .bind(idempotencyKey)
-      .first<{
-        proposal_id: string;
-        state: string;
-        pr_number: number | null;
-        pr_url: string | null;
-      }>();
-    if (fresh && (fresh.state === "dispatched" || fresh.state === "merged")) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              proposal_id: fresh.proposal_id,
-              state: fresh.state,
-              pr_number: fresh.pr_number,
-              pr_url: fresh.pr_url,
-              commit_sha: null,
-              idempotent: true,
-            }),
-          },
-        ],
-      };
-    }
-    if (fresh && fresh.pr_number != null) {
-      existing = fresh;
-    }
-  }
-
   try {
+    if (!isWinner) {
+      const fresh = await env.DB.prepare(
+        "SELECT proposal_id, state, pr_number, pr_url FROM proposal_dedup WHERE idempotency_key = ?",
+      )
+        .bind(idempotencyKey)
+        .first<{
+          proposal_id: string;
+          state: string;
+          pr_number: number | null;
+          pr_url: string | null;
+        }>();
+      if (fresh && (fresh.state === "dispatched" || fresh.state === "merged")) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                proposal_id: fresh.proposal_id,
+                state: fresh.state,
+                pr_number: fresh.pr_number,
+                pr_url: fresh.pr_url,
+                commit_sha: null,
+                idempotent: true,
+              }),
+            },
+          ],
+        };
+      }
+      if (fresh && fresh.pr_number != null) {
+        existing = fresh;
+      }
+    }
+
     // PR crash-window recovery for batches: if a non-terminal record exists
     // with no persisted PR number, reconcile GitHub BEFORE creating any
     // branch/commit/PR. Never treat an inconclusive search as absence.
@@ -1430,6 +1430,29 @@ export async function proposeMemoryUpdateBatch(
         };
       }
 
+      // base_tree must be a tree object SHA, not the commit SHA. Resolve the
+      // default-branch commit's tree and keep the commit SHA as the parent.
+      const commitTreeResp = await githubRequest(
+        env,
+        "/repos/" + env.GITHUB_REPOSITORY + "/git/commits/" + latestCommitSha,
+      );
+      if (!commitTreeResp.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get commit tree SHA." }],
+        };
+      }
+      const commitTreeData = (await commitTreeResp.json()) as {
+        tree?: { sha?: string };
+      };
+      const baseTreeSha = commitTreeData.tree?.sha;
+      if (!baseTreeSha) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Failed to get base tree SHA." }],
+        };
+      }
+
       // Create one tree containing all files.
       const treeEntries = normalized.map((n) => ({
         path: n.path,
@@ -1443,7 +1466,7 @@ export async function proposeMemoryUpdateBatch(
         {
           method: "POST",
           body: JSON.stringify({
-            base_tree: latestCommitSha,
+            base_tree: baseTreeSha,
             tree: treeEntries,
           }),
         },
@@ -1474,8 +1497,16 @@ export async function proposeMemoryUpdateBatch(
               title.replace(/[\r\n]+/g, " ") +
               "\n\nAgent: " +
               agent.agent_id +
+              "\nAgent-Root: " +
+              agent.root_path +
               "\nPaths: " +
               normalized.map((n) => n.path).join(", ") +
+              "\nAuthorization-Rule-IDs: " +
+              JSON.stringify(normalized.map((n) => n.rules)) +
+              "\nBase-Commit: " +
+              latestCommitSha +
+              "\nBase-Tree: " +
+              baseTreeSha +
               "\nProposal-ID: " +
               effectiveProposalId,
             tree: treeSha,
@@ -1531,7 +1562,14 @@ export async function proposeMemoryUpdateBatch(
             {
               proposal_id: effectiveProposalId,
               agent_id: agent.agent_id,
+              agent_root: agent.root_path,
               paths: normalized.map((n) => n.path),
+              authorization_rule_ids_by_path: Object.fromEntries(
+                normalized.map((n) => [n.path, n.rules]),
+              ),
+              base_commit_sha: latestCommitSha,
+              base_tree_sha: baseTreeSha,
+              github_commit_sha: commitSha,
             },
             null,
             2,

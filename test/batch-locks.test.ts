@@ -56,6 +56,11 @@ function gh() {
         return okResp({ sha: "commit" });
       if (path === `/repos/${repo}/git/refs` && options.method === "POST")
         return okResp({}, 201);
+      if (
+        path.startsWith(`/repos/${repo}/git/commits/`) &&
+        (!options.method || options.method === "GET")
+      )
+        return okResp({ tree: { sha: "base-tree" } });
       if (path.startsWith(`/repos/${repo}/pulls?state=`)) return okResp([]);
       if (path === `/repos/${repo}/pulls` && options.method === "POST") {
         return okResp({ number: 7, html_url: "u" }, 201);

@@ -58,6 +58,11 @@ function githubResponses() {
           { number: 5, html_url: `https://github.com/${repo}/pull/5` },
           201,
         );
+      if (
+        path.startsWith(`/repos/${repo}/git/commits/`) &&
+        (!options.method || options.method === "GET")
+      )
+        return okResp({ tree: { sha: "base-tree" } });
       if (path.startsWith(`/repos/${repo}/pulls?state=`)) return okResp([]);
       if (path.startsWith(`/repos/${repo}/pulls/5`))
         return okResp({ head: { sha: "commitsha" } });
@@ -70,28 +75,70 @@ function githubResponses() {
 
 function makeDb(opts: { claimChanges?: number; existing?: any } = {}) {
   const calls: Array<{ sql: string; params: unknown[] }> = [];
-  const claimChanges = opts.claimChanges ?? 1;
+  const proposals = new Map<string, any>();
   const existing = opts.existing ?? null;
   return {
     calls,
+    proposals,
     prepare: (sql: string) => {
       calls.push({ sql, params: [] });
-      const stmt = {
+      const stmt: any = {
         bind: (...params: unknown[]) => {
           calls[calls.length - 1].params = params;
           return stmt;
         },
         run: () => {
-          if (sql.includes("INSERT OR IGNORE INTO proposal_dedup"))
-            return { success: true, meta: { changes: claimChanges } };
-          if (sql.includes("UPDATE proposal_dedup"))
-            return { success: true, meta: { changes: 1 } };
-          if (sql.includes("INSERT INTO audit_log"))
-            return { success: true, meta: { changes: 1 } };
-          if (sql.includes("INSERT INTO write_locks")) {
-            // single holder for all locks; always free here
+          const p = calls[calls.length - 1].params;
+          if (sql.includes("INSERT OR IGNORE INTO proposal_dedup")) {
+            if (opts.claimChanges === 0 && existing)
+              return { success: true, meta: { changes: 0 } };
+            const key = p[2] as string;
+            if (!proposals.has(key)) {
+              proposals.set(key, {
+                proposal_id: p[0],
+                agent_id: p[1],
+                idempotency_key: key,
+                state: "pending",
+                pr_number: null,
+                pr_url: null,
+                authorization_rule_ids_json: p[3],
+                github_commit_sha: null,
+                updated_at: p[5],
+              });
+              return { success: true, meta: { changes: 1 } };
+            }
+            return { success: true, meta: { changes: 0 } };
+          }
+          if (sql.includes("UPDATE proposal_dedup")) {
+            const proposalId = p[p.length - 1] as string;
+            const row =
+              [...proposals.values()].find(
+                (r) => r.proposal_id === proposalId,
+              ) ?? (opts.claimChanges === 0 && existing ? existing : null);
+            if (row) {
+              if (sql.includes("SET state")) row.state = "dispatched";
+              const m = sql.match(
+                /SET pr_number = \?, pr_url = \?, updated_at/,
+              );
+              if (m) {
+                row.pr_number = p[0];
+                row.pr_url = p[1];
+              }
+              const m2 = sql.match(
+                /SET pr_number = \?, pr_url = \?, github_commit_sha/,
+              );
+              if (m2) {
+                row.pr_number = p[0];
+                row.pr_url = p[1];
+                row.github_commit_sha = p[2];
+              }
+            }
             return { success: true, meta: { changes: 1 } };
           }
+          if (sql.includes("INSERT INTO audit_log"))
+            return { success: true, meta: { changes: 1 } };
+          if (sql.includes("INSERT INTO write_locks"))
+            return { success: true, meta: { changes: 1 } };
           if (sql.includes("INSERT INTO canonical_revisions"))
             return { success: true, meta: { changes: 1 } };
           if (sql.includes("INSERT INTO search_index"))
@@ -102,7 +149,11 @@ function makeDb(opts: { claimChanges?: number; existing?: any } = {}) {
         },
         first: () => {
           if (sql.includes("FROM proposal_dedup WHERE idempotency_key = ?"))
-            return existing;
+            return (
+              proposals.get(calls[calls.length - 1].params[0] as string) ??
+              existing ??
+              null
+            );
           return null;
         },
         all: () => ({ success: true, results: [writeRule] }),
@@ -345,6 +396,11 @@ describe("atomic multi-file proposals", () => {
           return okResp({ sha: "commitsha" });
         if (path === `/repos/${repo}/git/refs` && options.method === "POST")
           return okResp({}, 201);
+        if (
+          path.startsWith(`/repos/${repo}/git/commits/`) &&
+          (!options.method || options.method === "GET")
+        )
+          return okResp({ tree: { sha: "base-tree" } });
         if (path.startsWith(`/repos/${repo}/pulls?state=`)) return okResp([]);
         if (path === `/repos/${repo}/pulls` && options.method === "POST")
           return okResp({ number: 5, html_url: "u" }, 201);
@@ -366,18 +422,36 @@ describe("atomic multi-file proposals", () => {
     expect(out.pr_number).toBe(5);
   });
 
-  it("is idempotent for reordered identical entries", async () => {
-    const db = makeDb({ claimChanges: 0 });
-    // existing row must be found via first() for idempotency; mock returns null so
-    // treat this as "not found and proceed to create" — still asserts no duplicate PR on a single call.
+  it("dedupes two equivalent submissions with reordered entries on one DB", async () => {
+    const db = makeDb();
+    const files = [
+      { path: "agent-a/a.md", content: "a" },
+      { path: "agent-a/b.md", content: "b" },
+    ];
     const r1 = await proposeMemoryUpdateBatch(makeEnv(db), agent, {
-      files: [
-        { path: "agent-a/a.md", content: "a" },
-        { path: "agent-a/b.md", content: "b" },
-      ],
+      files,
       title: "Batch",
       summary: "s",
     });
     expect(r1.isError).not.toBe(true);
+    const out1 = JSON.parse((r1.content![0] as any).text);
+    expect(out1.idempotent).toBe(false);
+
+    // Same persistent DB, entries reordered; must return the same proposal
+    // identity and create no second PR.
+    const r2 = await proposeMemoryUpdateBatch(makeEnv(db), agent, {
+      files: [...files].reverse(),
+      title: "Batch",
+      summary: "s",
+    });
+    expect(r2.isError).not.toBe(true);
+    const out2 = JSON.parse((r2.content![0] as any).text);
+    expect(out2.proposal_id).toBe(out1.proposal_id);
+    expect(out2.pr_number).toBe(out1.pr_number);
+    expect(out2.idempotent).toBe(true);
+    const prPosts = mockGithubRequest.mock.calls.filter(
+      (c: any) => c[1] === `/repos/${repo}/pulls` && c[2]?.method === "POST",
+    );
+    expect(prPosts.length).toBe(1);
   });
 });
