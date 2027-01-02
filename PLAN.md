@@ -137,8 +137,31 @@ The following is the prioritized memory-system roadmap, not a claim that these f
       the search index are updated for every path before locks are released.
       Idempotency is deterministic over agent + normalized sorted path/content
       contents. See `test/batch-proposals.test.ts` and ADR-014 (below).
+- [x] PR-creation crash-window recovery: when a non-terminal record has no
+      persisted `pr_number`, the batch reconciles GitHub by exact durable
+      `proposal_id` before creating anything; it adopts the existing PR and
+      persists it, and fails closed on inconclusive results. A non-terminal
+      record with a persisted `pr_number` adopts it. A non-winner that waits
+      for locks and finds no PR creates only after the winner finishes,
+      preventing duplicate PRs under identical concurrent submissions.
+- [x] Lock handling: locks are acquired in sorted order with bounded waiting;
+      partial acquisition releases previously acquired locks; expiry allows
+      reacquisition; canonical-revision and index writes carry ownership
+      fencing.
 - [ ] Live D1/GitHub concurrency and crash-window integration verification for
       batches — still outstanding (mocked tests only). No deletion support.
+
+### Known limitations (batch)
+
+- Failure after branch creation but before PR creation leaves a stray branch
+  and commit; the retry creates a new commit/PR (branch name is random and not
+  persisted, so it is not reused). This window is not fully recovered — no
+  GitHub-side branch/proposal reconciliation exists for it.
+- Failure after canonical-revision/index updates is best-effort and audited;
+  `reconcileIndex` repairs divergence, but there is no transactional rollback
+  across GitHub + D1.
+- All concurrency/recovery tests are mocked (in-memory D1 + fake GitHub); real
+  D1 and GitHub behavior under simultaneous requests is unverified.
 
 ### Additional outstanding work identified during roadmap reconciliation
 
