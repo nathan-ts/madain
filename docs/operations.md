@@ -176,3 +176,56 @@ Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`
 - Worker logs record only operational metadata: agent_id, action, canonical path, outcome, result code, matched authorization rule IDs, and commit SHA when applicable.
 - Never log document bodies, bearer tokens, installation tokens, private keys, request headers, or unauthorized path metadata.
 - Proposal metadata (proposal ID, agent/root, path, base SHA, authorization rule IDs, commit SHA) is archived in the GitHub PR body and commit message; D1 stores only a compact idempotency/status index.
+
+## Monitoring and diagnostics
+
+Worker logs are structured JSON emitted via `console.error` as a single line per event:
+
+```json
+{"event":"reconciliation.failed","ts":"...","message":"..."}
+```
+
+Operators filter Worker logs by `event` and `correlation_id`. Events emitted today:
+
+- `worker.unhandled_error` — top-level Worker exception.
+- `reconciliation.incomplete` — scheduled reconciliation did not finish (bound reached or partial failure).
+- `reconciliation.failed` — scheduled reconciliation threw.
+
+### Privacy
+
+Structured events never include document bodies, access tokens, client secrets, private keys or unauthorized path metadata. Only event names, counts, reasons and correlation IDs are emitted. Audit records in D1 likewise exclude bodies and credentials (see `docs/security-model.md`).
+
+### Expected denials vs infrastructure failures
+
+Expected authorization denials are recorded in `audit_log` with outcome `deny` and a reason code (`POLICY_DENIED`, `SECRET_DETECTED`, `INSUFFICIENT_SCOPE`, etc.). Infrastructure failures surface as `error` outcomes or as the operational events above. Distinguish them by outcome, not by message text.
+
+### D1 backup and restore (design only — not yet implemented)
+
+1. Export identities, path rules, audit records and proposal state from D1 using `wrangler d1 export` against a **disposable** database only.
+2. Restore into a new disposable database and verify row counts and foreign-key integrity.
+3. Intentionally expired audit/proposal records may be dropped per retention policy; document the cutoff.
+4. Never export or restore against production D1 without explicit operator approval.
+
+### OAuth client and agent rotation/revocation (design only)
+
+- Revocation = D1 status flip plus token invalidation, checked on every request.
+- Rotation requires re-issuing the client secret and updating the hashed value.
+- Recovery from accidental revocation requires operator re-activation; no self-service path exists.
+- Drill: revoke, verify 401 on next request, re-activate, verify recovery. Not yet implemented or tested.
+
+### Terraform state backup and recovery (design only)
+
+- Keep Terraform state in the configured remote backend; back up the state file per provider documentation.
+- Worker secrets are provisioned directly as `secret_text` bindings; never in Terraform.
+- Recovery: restore state, re-apply with `DEPLOY_ENABLED=false`, verify bindings.
+
+### Worker secret rotation (design only)
+
+- Rotate `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`, `AGENT_TOKEN_PEPPER` directly in Cloudflare.
+- Confirm `keep_bindings` preserves them on redeploy.
+- Re-run enrollment and a safe proposal end to end after rotation.
+
+### Production deployment and migration approval
+
+- CI validation runs checks only; it does not deploy.
+- Any production migration, deployment, credential rotation or policy change requires explicit operator approval and is not automated.

@@ -274,6 +274,19 @@ A roadmap item is complete only when its implementation (where applicable), test
 
 [MARM memory](https://github.com/Lyellr88/marm-memory) is a relevant reference. Competitors mentioned in its discussion include [Graphiti](https://github.com/getzep/graphiti), [Mem0](https://github.com/mem0ai/mem0), and [HEROdb](https://github.com/HEROdb). These are comparison points, not dependencies or a commitment to adopt their architecture.
 
+## Phase 5A — Operational assurance (active)
+
+- Monitoring/diagnostics: structured operational events (`logOperationalEvent`) emitted
+  to Worker logs as single-line JSON; privacy-preserving (no bodies, tokens,
+  secrets, unauthorized paths). Documented in `docs/operations.md`.
+- Audit logging already covers auth failures, scope/policy denials, proposal
+  dispatch, scan outcome and merge outcome; rate limiting enforced per client.
+- Genuine D1 verification remains an open, separate gap (WSL1 limitation).
+- Follow-up designs documented (not implemented): D1 backup/restore drills,
+  OAuth client/agent rotation and revocation drills, Terraform state backup and
+  recovery, Worker secret rotation runbook, production deployment/migration
+  approval safeguards.
+
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.

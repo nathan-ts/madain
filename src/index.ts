@@ -95,6 +95,23 @@ const rateLimitState = new Map<
   { count: number; windowStart: number }
 >();
 
+// Structured, privacy-preserving operational event. Never includes document
+// bodies, access tokens, client secrets, private keys or unauthorized paths.
+// Operators filter Worker logs by `event` and `correlation_id`.
+export function logOperationalEvent(
+  event: string,
+  details: Record<string, string | number | boolean | null> = {},
+  correlationId?: string,
+): void {
+  const payload: Record<string, unknown> = {
+    event,
+    ts: new Date().toISOString(),
+    ...details,
+  };
+  if (correlationId) payload.correlation_id = correlationId;
+  console.error(JSON.stringify(payload));
+}
+
 export function checkRateLimit(agentId: string): boolean {
   const now = Date.now();
   const entry = rateLimitState.get(agentId);
@@ -4095,7 +4112,7 @@ export default {
         ctx,
       );
     } catch (error) {
-      console.error("Worker error:", error);
+      logOperationalEvent("worker.unhandled_error", { message: error instanceof Error ? error.message : String(error) });
       return Response.json(
         {
           error: "internal_error",
@@ -4125,25 +4142,18 @@ export default {
               maxFiles: 100,
             });
             if (!report.complete) {
-              console.error(
-                "Scheduled reconciliation incomplete: " +
-                  (report.error ?? "bound-reached") +
-                  " (added=" +
-                  report.added +
-                  ", updated=" +
-                  report.updated +
-                  ", removed=" +
-                  report.removed +
-                  ", failed=" +
-                  report.failed +
-                  ")",
-              );
+              logOperationalEvent("reconciliation.incomplete", {
+                reason: report.error ?? "bound-reached",
+                added: report.added,
+                updated: report.updated,
+                removed: report.removed,
+                failed: report.failed,
+              });
             }
           } catch (error) {
-            console.error(
-              "Scheduled reconciliation failed: " +
-                (error instanceof Error ? error.message : String(error)),
-            );
+            logOperationalEvent("reconciliation.failed", {
+              message: error instanceof Error ? error.message : String(error),
+            });
           }
         })(),
         cleanupBackups(env, ctx),
