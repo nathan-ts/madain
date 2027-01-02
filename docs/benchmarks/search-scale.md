@@ -47,3 +47,10 @@ Queries passed: 7/7
 - RSS delta includes the generated documents and SQLite page cache; it is
   not a controlled memory benchmark.
 - No ranking changes were made for this measurement.
+
+## Live D1
+
+Not run. A live-D1 rerun requires a disposable D1 database with the production
+migrations and a seeded corpus, plus explicit authorization to create/use it;
+production reads/writes are excluded. `scripts/bench-search.ts` is the SQLite
+proxy harness; a live mode would need a D1 adapter and a seeding strategy.
