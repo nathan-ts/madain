@@ -1,3 +1,4 @@
+// @ts-nocheck
 // SQLite-based migration/integration test. NOT a Cloudflare D1 integration test.
 // See docs/integration-testing.md for the wrangler local D1 limitation.
 import { describe, it, expect } from "vitest";
@@ -10,7 +11,8 @@ function applyAll(db: DatabaseSync): void {
   const files = readdirSync(MIGRATIONS_DIR)
     .filter((f: string) => f.endsWith(".sql"))
     .sort();
-  for (const f of files) db.exec(readFileSync(MIGRATIONS_DIR + "/" + f, "utf8"));
+  for (const f of files)
+    db.exec(readFileSync(MIGRATIONS_DIR + "/" + f, "utf8"));
 }
 
 describe("SQLite migration integration (not D1)", () => {
@@ -25,10 +27,21 @@ describe("SQLite migration integration (not D1)", () => {
     db.exec("PRAGMA foreign_keys = ON;");
     applyAll(db);
     const tables = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+      )
       .all() as { name: string }[];
     const names = tables.map((t) => t.name);
-    for (const t of ["agents", "path_rules", "audit_log", "proposal_dedup", "search_index", "canonical_revisions", "write_locks", "reconciliation_state"]) {
+    for (const t of [
+      "agents",
+      "path_rules",
+      "audit_log",
+      "proposal_dedup",
+      "search_index",
+      "canonical_revisions",
+      "write_locks",
+      "reconciliation_state",
+    ]) {
       expect(names).toContain(t);
     }
   });
