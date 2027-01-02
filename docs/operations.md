@@ -195,32 +195,61 @@ Operators filter Worker logs by `event` and `correlation_id`. Events emitted tod
 
 Structured events never include document bodies, access tokens, client secrets, private keys or unauthorized path metadata. Only event names, counts, reasons and correlation IDs are emitted. Audit records in D1 likewise exclude bodies and credentials (see `docs/security-model.md`).
 
+### Structured operational events (Phase 5B hardening)
+
+`logOperationalEvent` accepts only allowlisted fields per event
+(`worker.unhandled_error` -> `reason`;
+`reconciliation.incomplete` -> `reason`, counts;
+`reconciliation.failed` -> `reason`). Unknown events emit only an
+`unknown_event` marker. `reason` is scrubbed (query strings, bearer tokens,
+`token=`/`secret=`/`password=` patterns, newlines, capped at 200 chars) and
+raw exception messages are not emitted; errors are reduced to a stable
+`safeErrorReason` category. `x-request-id`/`x-correlation-id` headers are used
+as `correlation_id` when present and scrubbed the same way. Sensitive-looking
+fields passed by callers (`path`, document bodies, authorization headers,
+client secrets) are dropped. Covered by proxy tests; not a substitute for
+reviewing future event call sites.
+
 ### Expected denials vs infrastructure failures
 
 Expected authorization denials are recorded in `audit_log` with outcome `deny` and a reason code (`POLICY_DENIED`, `SECRET_DETECTED`, `INSUFFICIENT_SCOPE`, etc.). Infrastructure failures surface as `error` outcomes or as the operational events above. Distinguish them by outcome, not by message text.
 
-### D1 backup and restore (Phase 5B — disposable drills)
+### D1 backup and restore (Phase 5B — disposable drills, implemented, SQLite proxy tested)
 
-Scripts: `scripts/d1-backup.sh`, `scripts/d1-restore.sh`. Both require
-`D1_ENV=disposable` and refuse otherwise.
+Scripts: `scripts/d1-backup.sh`, `scripts/d1-restore.sh`,
+`scripts/lib/target-guard.sh`, `scripts/lib/restore-verify.ts`,
+`scripts/verify-restore-db.ts`. The old `D1_ENV=disposable` string is NOT a
+trust boundary. Both scripts require the target UUID to appear in
+`scripts/disposable-d1-allowlist.txt` (format `ACCOUNT_ID:DATABASE_ID` or bare
+`DATABASE_ID`), reject missing/malformed/non-allowlisted IDs and account
+mismatches, and exit nonzero. Production IDs must never be added to the
+allowlist. Backup and restore each run the guard independently.
 
-1. Export: `D1_DATABASE_ID=<id> D1_ENV=disposable ./scripts/d1-backup.sh [out-dir]`.
-   Uses `wrangler d1 export`; verifies non-empty output and presence of all
-   expected tables.
-2. Restore into a SEPARATE disposable database:
-   `D1_TARGET_ID=<id> D1_ENV=disposable ./scripts/d1-restore.sh <backup.sql>`.
-3. Verify row counts, foreign-key integrity, migrations/schema objects, agent
-   identities, path rules, canonical revisions, proposal/idempotency state,
-   audit history within retention window, search-index consistency/rebuild.
-4. Expired audit (90d) and proposal-dedup (90d) rows, transient
-   `write_locks`, `oauth_auth_codes`, expired tokens, and reconciliation
-   lease state may be dropped. `agents`, `oauth_clients`, `path_rules`,
-   `canonical_revisions`, `proposal_dedup` (within window) must be restored.
-5. Never export or restore against production D1 without explicit operator
-   approval. Production restore is forbidden by script guard.
+Export:
+`D1_DATABASE_ID=<uuid> D1_ACCOUNT_ID=<acct> ./scripts/d1-backup.sh [out-dir]`
+The script verifies the target, exports, loads the dump into SQLite and fails
+if any expected table/schema is missing.
 
-Recovery limitations: SQLite proxy tests are not proof of D1 behavior; genuine
-D1 verification remains open (WSL1 limitation).
+Restore:
+`D1_TARGET_ID=<uuid> D1_ACCOUNT_ID=<acct> ./scripts/d1-restore.sh <backup.sql>`
+The script restores, exports the target back to SQLite, and runs verification.
+It distinguishes: restore command completed -> structural verification passed
+-> data integrity verification passed -> application-level checks (documented
+as separate manual steps). It exits nonzero on any failure and never reports
+success from SQL execution alone.
+
+Automated checks (`scripts/lib/restore-verify.ts`): integrity_check, foreign_key_check,
+required tables, all 15 migration names in `d1_migrations`, agents/path_rules/
+canonical_revisions/proposal_dedup/audit_log preservation, status/match_type
+validity, and retention/transient policy. The documented policy
+(`applyRestorePolicy`) prunes expired `write_locks`, OAuth auth codes and
+tokens, and audit/proposal-dedup rows older than the cutoff (default 90 days).
+Search-index rows must have a canonical revision (otherwise a documented rebuild
+is required).
+
+Evidence status: round trip, corrupted/incomplete/invalid rejection, target
+guard, and logging privacy tests are SQLite proxy evidence only. Genuine D1
+backup/restore verification remains OPEN (WSL1 limitation).
 
 ### OAuth client and agent rotation/revocation (design only)
 

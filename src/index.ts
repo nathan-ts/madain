@@ -95,6 +95,50 @@ const rateLimitState = new Map<
   { count: number; windowStart: number }
 >();
 
+// Event-specific allowlist. Details outside these keys are dropped, so a
+// caller cannot smuggle document bodies, tokens, secrets, private keys or
+// unauthorized path metadata into a log line.
+const OPERATIONAL_EVENT_FIELDS: Record<string, readonly string[]> = {
+  "worker.unhandled_error": ["reason"],
+  "reconciliation.incomplete": [
+    "reason",
+    "added",
+    "updated",
+    "removed",
+    "failed",
+  ],
+  "reconciliation.failed": ["reason"],
+};
+
+function scrubText(value: string): string {
+  return value
+    .replace(/\?.*$/, "")
+    .replace(/\bbearer\s+[A-Za-z0-9._~+/=-]+/gi, "bearer [redacted]")
+    .replace(
+      /\b(token|secret|password|api[_-]?key|private[_-]?key)\b\s*[=:]\s*\S+/gi,
+      "$1=[redacted]",
+    )
+    .replace(/\s+/g, " ")
+    .slice(0, 200);
+}
+
+export function safeErrorReason(error: unknown): string {
+  const name = error instanceof Error ? error.name : "Error";
+  const known: Record<string, string> = {
+    Error: "internal_error",
+    TypeError: "type_error",
+    RangeError: "range_error",
+  };
+  return known[name] ?? "error";
+}
+
+export function requestCorrelationId(request: Request): string | undefined {
+  const raw =
+    request.headers.get("x-request-id") ??
+    request.headers.get("x-correlation-id");
+  return raw ? scrubText(raw) : undefined;
+}
+
 // Structured, privacy-preserving operational event. Never includes document
 // bodies, access tokens, client secrets, private keys or unauthorized paths.
 // Operators filter Worker logs by `event` and `correlation_id`.
@@ -103,12 +147,28 @@ export function logOperationalEvent(
   details: Record<string, string | number | boolean | null> = {},
   correlationId?: string,
 ): void {
+  const allowed = OPERATIONAL_EVENT_FIELDS[event];
+  if (!allowed) {
+    console.error(
+      JSON.stringify({
+        event,
+        ts: new Date().toISOString(),
+        error: "unknown_event",
+      }),
+    );
+    return;
+  }
   const payload: Record<string, unknown> = {
     event,
     ts: new Date().toISOString(),
-    ...details,
   };
-  if (correlationId) payload.correlation_id = correlationId;
+  for (const key of allowed) {
+    const value = details[key];
+    if (value === undefined) continue;
+    if (key === "reason") payload.reason = scrubText(String(value));
+    else payload[key] = Number(value) || 0;
+  }
+  if (correlationId) payload.correlation_id = scrubText(correlationId);
   console.error(JSON.stringify(payload));
 }
 
@@ -4112,9 +4172,11 @@ export default {
         ctx,
       );
     } catch (error) {
-      logOperationalEvent("worker.unhandled_error", {
-        message: error instanceof Error ? error.message : String(error),
-      });
+      logOperationalEvent(
+        "worker.unhandled_error",
+        { reason: safeErrorReason(error) },
+        requestCorrelationId(request),
+      );
       return Response.json(
         {
           error: "internal_error",
@@ -4154,7 +4216,7 @@ export default {
             }
           } catch (error) {
             logOperationalEvent("reconciliation.failed", {
-              message: error instanceof Error ? error.message : String(error),
+              reason: safeErrorReason(error),
             });
           }
         })(),

@@ -289,12 +289,17 @@ A roadmap item is complete only when its implementation (where applicable), test
 
 ## Phase 5B — D1 backup, restore and recovery verification (in progress)
 
-- Backup/export script (`scripts/d1-backup.sh`) and restore drill script
-  (`scripts/d1-restore.sh`) with disposable-only guards.
-- SQLite proxy tests (`test/d1-backup-restore.test.ts`) verify migration
-  application, table presence, FK enforcement, transient-record expiry.
-- Genuine D1 verification remains OPEN (WSL1 limitation); SQLite results are
-  proxy evidence only.
+- Implemented: disposable-only target guard (UUID + allowlist + optional
+  account match, shared by backup and restore), automated restore verification
+  (`scripts/lib/restore-verify.ts`, CLI `scripts/verify-restore-db.ts`),
+  export/restore scripts, and hardened `logOperationalEvent` (event allowlist,
+  scrubbing, safe error reasons, correlation IDs).
+- Tested (SQLite proxy evidence, 196 tests total): export/restore round trip,
+  transient/expired retention policy, corrupted/incomplete/invalid backup
+  rejection, target-guard missing/malformed/non-allowlisted/account-mismatch
+  cases, and logging privacy.
+- Not tested: genuine Cloudflare D1 execution/export/restore (WSL1 limitation).
+  SQLite results are proxy evidence only; recovery against D1 remains OPEN.
 - OAuth/client lifecycle, Terraform state recovery, Worker secret rotation
   remain separate follow-ups.
 
