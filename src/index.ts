@@ -1295,12 +1295,6 @@ export async function proposeMemoryUpdateBatch(
     };
   }
   const effectiveProposalId = existing?.proposal_id ?? proposalId;
-  console.log("BATCH", {
-    isWinner,
-    hasExisting: !!existing,
-    pr: existing?.pr_number,
-    state: existing?.state,
-  });
 
   // Acquire locks for all paths in deterministic (sorted) order, waiting
   // briefly for an in-flight holder. After acquiring, a non-winner re-reads
