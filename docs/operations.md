@@ -182,7 +182,7 @@ Madain enforces a per-agent request rate limit inside the Worker (`src/index.ts`
 Worker logs are structured JSON emitted via `console.error` as a single line per event:
 
 ```json
-{"event":"reconciliation.failed","ts":"...","message":"..."}
+{ "event": "reconciliation.failed", "ts": "...", "message": "..." }
 ```
 
 Operators filter Worker logs by `event` and `correlation_id`. Events emitted today:

@@ -4112,7 +4112,9 @@ export default {
         ctx,
       );
     } catch (error) {
-      logOperationalEvent("worker.unhandled_error", { message: error instanceof Error ? error.message : String(error) });
+      logOperationalEvent("worker.unhandled_error", {
+        message: error instanceof Error ? error.message : String(error),
+      });
       return Response.json(
         {
           error: "internal_error",
