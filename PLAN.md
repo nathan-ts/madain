@@ -274,6 +274,41 @@ A roadmap item is complete only when its implementation (where applicable), test
 
 [MARM memory](https://github.com/Lyellr88/marm-memory) is a relevant reference. Competitors mentioned in its discussion include [Graphiti](https://github.com/getzep/graphiti), [Mem0](https://github.com/mem0ai/mem0), and [HEROdb](https://github.com/HEROdb). These are comparison points, not dependencies or a commitment to adopt their architecture.
 
+## Phase 5A — Operational assurance (active)
+
+- Monitoring/diagnostics: structured operational events (`logOperationalEvent`) emitted
+  to Worker logs as single-line JSON; privacy-preserving (no bodies, tokens,
+  secrets, unauthorized paths). Documented in `docs/operations.md`.
+- Audit logging already covers auth failures, scope/policy denials, proposal
+  dispatch, scan outcome and merge outcome; rate limiting enforced per client.
+- Genuine D1 verification remains an open, separate gap (WSL1 limitation).
+- Follow-up designs documented (not implemented): D1 backup/restore drills,
+  OAuth client/agent rotation and revocation drills, Terraform state backup and
+  recovery, Worker secret rotation runbook, production deployment/migration
+  approval safeguards.
+
+## Phase 5B — D1 backup, restore and recovery verification (in progress)
+
+- Implemented: disposable-only target guard (UUID + allowlist + optional
+  account match, shared by backup and restore), automated restore verification
+  (`scripts/lib/restore-verify.ts`, CLI `scripts/verify-restore-db.ts`),
+  export/restore scripts, and hardened `logOperationalEvent` (event allowlist,
+  scrubbing, safe error reasons, correlation IDs).
+- Tested (SQLite proxy evidence): export/restore round trip, transient/expired
+  retention policy, corrupted/incomplete/invalid backup rejection,
+  target-guard missing/malformed/non-allowlisted/account-mismatch cases,
+  logging privacy, and a CLI/script integration test (guard -> execute -> apply
+  retention to the target -> export -> verify) using an offline wrangler
+  stand-in. `verify-restore-db.ts`/`verify-restore-pair.ts` verify only;
+  `d1-restore.sh` applies the policy to the disposable target before
+  re-export/verification. Pair verification compares target contents against
+  source-minus-policy per table (allowing legitimately empty tables). Both
+  CLIs are type-checked via `typecheck:scripts` (`@types/node`).
+- Not tested: genuine Cloudflare D1 execution/export/restore (WSL1 limitation).
+  SQLite results are proxy evidence only; recovery against D1 remains OPEN.
+- OAuth/client lifecycle, Terraform state recovery, Worker secret rotation
+  remain separate follow-ups.
+
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.

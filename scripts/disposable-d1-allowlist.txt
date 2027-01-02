@@ -1,0 +1,3 @@
+# Disposable D1 database IDs permitted by the backup/restore drills.
+# Format: one per line. Optional account prefix "ACCOUNT_ID:DATABASE_ID".
+# Production IDs must never appear here. The operator maintains this file.

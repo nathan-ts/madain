@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+// Offline stand-in for `wrangler d1` used by the restore-drill integration test.
+// It maps each D1 id to a local SQLite file so the real shell/CLI sequence
+// (guard -> execute -> policy -> export -> verify) can be exercised without
+// Cloudflare credentials. Not production code.
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+const dir = process.env.FAKE_D1_DIR;
+if (!dir) {
+  console.error("fake-wrangler: FAKE_D1_DIR not set");
+  process.exit(2);
+}
+mkdirSync(dir, { recursive: true });
+
+const args = process.argv.slice(2);
+const [cmd, sub, id] = args;
+const val = (flag) => {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : null;
+};
+
+const targetFile = (id) => join(dir, `${id}.sqlite`);
+
+function openTarget(id) {
+  const f = targetFile(id);
+  if (!existsSync(f)) {
+    const d = new DatabaseSync(f);
+    d.exec("PRAGMA foreign_keys = OFF;");
+    d.close();
+  }
+  return new DatabaseSync(f);
+}
+
+const TABLE_ORDER = [
+  "agents",
+  "oauth_clients",
+  "path_rules",
+  "pending_registrations",
+  "proposals",
+  "proposal_dedup",
+  "audit_log",
+  "search_index",
+  "canonical_revisions",
+  "write_locks",
+  "reconciliation_state",
+  "oauth_auth_codes",
+  "oauth_access_tokens",
+  "oauth_refresh_tokens",
+  "d1_migrations",
+];
+function dump(db) {
+  const lines = ["BEGIN;", "PRAGMA foreign_keys = OFF;"];
+  const present = new Set(
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+      )
+      .all()
+      .map((r) => r.name),
+  );
+  const tables = TABLE_ORDER.filter((t) => present.has(t));
+  for (const t of tables) {
+    const ddl = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")
+      .get(t);
+    lines.push(`${ddl.sql};`);
+    const cols = db
+      .prepare(`PRAGMA table_info("${t}")`)
+      .all()
+      .map((r) => r.name);
+    for (const row of db.prepare(`SELECT * FROM "${t}"`).all()) {
+      const vals = cols.map((c) => {
+        const v = row[c];
+        if (v === null || v === undefined) return "NULL";
+        if (typeof v === "number") return String(v);
+        if (typeof v === "bigint") return v.toString();
+        return "'" + String(v).replace(/'/g, "''") + "'";
+      });
+      lines.push(
+        `INSERT INTO "${t}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${vals.join(",")});`,
+      );
+    }
+  }
+  lines.push("COMMIT;");
+  return lines.join("\n");
+}
+
+if (cmd === "d1" && sub === "export") {
+  const out = val("--output");
+  const d = openTarget(id);
+  writeFileSync(out, dump(d));
+  d.close();
+} else if (cmd === "d1" && sub === "execute") {
+  const file = val("--file");
+  const d = openTarget(id);
+  d.exec(readFileSync(file, "utf8"));
+  d.close();
+} else {
+  console.error("fake-wrangler: unsupported args:", args);
+  process.exit(2);
+}
