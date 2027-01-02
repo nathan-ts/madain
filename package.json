@@ -14,7 +14,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "enroll": "tsx enrollment-cli.ts",
-    "typecheck:scripts": "tsc -p scripts/tsconfig.json"
+    "typecheck:scripts": "tsc -p scripts/tsconfig.json && tsc -p scripts/tsconfig.bench.json",
+    "bench:search": "tsx scripts/bench-search.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",

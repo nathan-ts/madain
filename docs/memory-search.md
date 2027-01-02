@@ -175,6 +175,21 @@ raw-row accounting (honest DB work) and document this trade-off. Proposed
 alternative for a future pass: report `candidates_scanned` as authorized-row
 count while keeping a separate raw-row ceiling for termination.
 
+### Measured scale (SQLite proxy, not live D1)
+
+`scripts/bench-search.ts` runs the real `searchIndex` against `node:sqlite`
+with the production schema and rules, over 1k/5k/20k/50k generated rows and
+30 deterministic queries (2 warm-up, 7 measured runs). Results:
+`docs/benchmarks/search-scale.md` — p50 8.1-93.3 ms, p95 21.7-502.9 ms,
+max 25.5-959.8 ms, 0 errors, 7/7 eval-corpus queries passed, and
+`budget_exhausted` on 14/210 to 182/210 runs as the corpus grows (common
+queries hit the 1000-candidate ceiling). RSS delta 2.2-9.6 MB; DB size
+1.2-56.6 MB. Each timed call includes rules lookup, candidate paging,
+ranking, and audit.
+
+This is proxy evidence: live D1 measurement remains deferred (no disposable
+D1 authorized; production reads excluded).
+
 ## Stale / missing / unavailable index data
 
 - If D1 is unavailable, `memory_search` returns an error (fail safely), never
