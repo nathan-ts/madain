@@ -124,6 +124,22 @@ The following is the prioritized memory-system roadmap, not a claim that these f
 4. **Next-step policy task — make default IAM policy predictable and minimize manually configured ACL data.** Review D1 baseline and path-rule conventions so routine onboarding requires minimal policy maintenance. Do not introduce role-based per-agent ACL lists as a prerequisite.
 5. **Operational follow-through:** audit completeness, quotas/rate limits and alerting, plus rotation/revocation and D1 backup/restore drills remain important operational tasks; track these alongside the memory roadmap.
 
+#### H. Atomic multi-file proposals
+
+- [x] **Atomic multi-file proposals (single branch).** `propose_memory_update`
+  now accepts either the legacy single-file `path`+`content` or a `files`
+  batch. Every entry is validated (normalization, duplicate-after-normalization
+  rejection, per-path authorization, secret scanning, per-file and aggregate
+  size) before any GitHub write; a failure in one entry rejects the whole batch
+  with no partial writes. A successful batch creates exactly one Git tree, one
+  commit, one branch and one PR via the Git Data API. Per-path locks are
+  acquired in sorted order with ownership fencing; canonical revisions and
+  the search index are updated for every path before locks are released.
+  Idempotency is deterministic over agent + normalized sorted path/content
+  contents. See `test/batch-proposals.test.ts` and ADR-014 (below).
+- [ ] Live D1/GitHub concurrency and crash-window integration verification for
+  batches — still outstanding (mocked tests only). No deletion support.
+
 ### Additional outstanding work identified during roadmap reconciliation
 
 The items below supplement the immediate roadmap. They are generic product and engineering work for the public Madain project, not statements about the configuration, security posture, or remediation status of any particular deployment. Where an item concerns an earlier review concern, first inspect the current implementation and tests; do not assume the defect remains present.
