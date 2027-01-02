@@ -1,0 +1,8 @@
+name = "madain-integration-test"
+main = "index.js"
+compatibility_date = "2026-12-23"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "madain_test_local"
+database_id = "00000000-0000-0000-0000-000000000000"

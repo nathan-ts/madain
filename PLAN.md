@@ -274,6 +274,22 @@ A roadmap item is complete only when its implementation (where applicable), test
 
 [MARM memory](https://github.com/Lyellr88/marm-memory) is a relevant reference. Competitors mentioned in its discussion include [Graphiti](https://github.com/getzep/graphiti), [Mem0](https://github.com/mem0ai/mem0), and [HEROdb](https://github.com/HEROdb). These are comparison points, not dependencies or a commitment to adopt their architecture.
 
+## Phase 4A — Local integration testing (completed evidence)
+
+- Genuine local Cloudflare D1 execution via Wrangler is **not available** in this
+  WSL1 environment (tcmalloc `MmapAligned`/out-of-memory during virtual-address
+  allocation). Wrangler 4.176.0 was used; command and failure are documented in
+  `docs/integration-testing.md`.
+- SQLite fallback tests run against `node:sqlite`:
+  - `test/migration-legacy-proposal.test.ts` (11 tests) — migration 0008 backfill.
+  - `test/integration/sqlite-migrations.test.ts` (3 tests) — all migrations apply
+    cleanly; core tables and indexes present.
+- These are **SQLite tests, not D1 tests**. They do not establish D1-specific
+  behavior (statement limits, remote binding, D1 `batch` semantics) or real
+  GitHub + D1 concurrency/crash recovery.
+- Remaining gap: true D1 integration requires a host where Wrangler local D1
+  runs (non-WSL1 or a newer Wrangler build). No production D1 was touched.
+
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.
