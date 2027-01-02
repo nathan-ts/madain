@@ -287,6 +287,17 @@ A roadmap item is complete only when its implementation (where applicable), test
   recovery, Worker secret rotation runbook, production deployment/migration
   approval safeguards.
 
+## Phase 5B — D1 backup, restore and recovery verification (in progress)
+
+- Backup/export script (`scripts/d1-backup.sh`) and restore drill script
+  (`scripts/d1-restore.sh`) with disposable-only guards.
+- SQLite proxy tests (`test/d1-backup-restore.test.ts`) verify migration
+  application, table presence, FK enforcement, transient-record expiry.
+- Genuine D1 verification remains OPEN (WSL1 limitation); SQLite results are
+  proxy evidence only.
+- OAuth/client lifecycle, Terraform state recovery, Worker secret rotation
+  remain separate follow-ups.
+
 ## Ready / available now
 
 - Node 22.22.1 pinned in-repo; lockfile committed.

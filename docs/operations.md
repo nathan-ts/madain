@@ -199,12 +199,28 @@ Structured events never include document bodies, access tokens, client secrets, 
 
 Expected authorization denials are recorded in `audit_log` with outcome `deny` and a reason code (`POLICY_DENIED`, `SECRET_DETECTED`, `INSUFFICIENT_SCOPE`, etc.). Infrastructure failures surface as `error` outcomes or as the operational events above. Distinguish them by outcome, not by message text.
 
-### D1 backup and restore (design only — not yet implemented)
+### D1 backup and restore (Phase 5B — disposable drills)
 
-1. Export identities, path rules, audit records and proposal state from D1 using `wrangler d1 export` against a **disposable** database only.
-2. Restore into a new disposable database and verify row counts and foreign-key integrity.
-3. Intentionally expired audit/proposal records may be dropped per retention policy; document the cutoff.
-4. Never export or restore against production D1 without explicit operator approval.
+Scripts: `scripts/d1-backup.sh`, `scripts/d1-restore.sh`. Both require
+`D1_ENV=disposable` and refuse otherwise.
+
+1. Export: `D1_DATABASE_ID=<id> D1_ENV=disposable ./scripts/d1-backup.sh [out-dir]`.
+   Uses `wrangler d1 export`; verifies non-empty output and presence of all
+   expected tables.
+2. Restore into a SEPARATE disposable database:
+   `D1_TARGET_ID=<id> D1_ENV=disposable ./scripts/d1-restore.sh <backup.sql>`.
+3. Verify row counts, foreign-key integrity, migrations/schema objects, agent
+   identities, path rules, canonical revisions, proposal/idempotency state,
+   audit history within retention window, search-index consistency/rebuild.
+4. Expired audit (90d) and proposal-dedup (90d) rows, transient
+   `write_locks`, `oauth_auth_codes`, expired tokens, and reconciliation
+   lease state may be dropped. `agents`, `oauth_clients`, `path_rules`,
+   `canonical_revisions`, `proposal_dedup` (within window) must be restored.
+5. Never export or restore against production D1 without explicit operator
+   approval. Production restore is forbidden by script guard.
+
+Recovery limitations: SQLite proxy tests are not proof of D1 behavior; genuine
+D1 verification remains open (WSL1 limitation).
 
 ### OAuth client and agent rotation/revocation (design only)
 
